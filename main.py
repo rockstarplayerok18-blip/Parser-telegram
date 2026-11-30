@@ -2,6 +2,7 @@ import os
 import re
 import asyncio
 import logging
+import sqlite3
 
 import requests
 from bs4 import BeautifulSoup
@@ -10,23 +11,24 @@ from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand
 
-# --- НАСТРОЙКИ (берутся из переменных окружения Railway) ---
+# --- НАСТРОЙКИ ---
 API_TOKEN = os.getenv("API_TOKEN")
 
 if not API_TOKEN:
     raise SystemExit(
-        "API_TOKEN не задан! Добавь переменную API_TOKEN в Railway → Variables."
+        "❌ API_TOKEN не задан! Добавь переменную API_TOKEN в Railway → Variables."
     )
 
+# Каналы, которые парсим
 CHANNELS_LIST = os.getenv(
     "CHANNELS_LIST",
     "nft_gifts,gift_exchange,nft_trading,star_gram,gift_bot"
 ).split(",")
 CHANNELS_LIST = [ch.strip().lstrip("@") for ch in CHANNELS_LIST if ch.strip()]
 
+# Ключевые слова
 UPGRADE_KEYWORDS = ["улучшил", "улучшение", "апгрейд", "upgrade", "upgraded", "повысил"]
 GIFT_KEYWORDS = ["подарок", "подарки", "gift", "gifts", "nft", "unique", "collectible"]
-USERNAME_RE = re.compile(r"@[A-Za-z0-9_]{4,32}")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -37,21 +39,47 @@ HEADERS = {
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-already_shown = set()
+# --- БАЗА ДАННЫХ (чтобы не спамить после рестарта) ---
+DB_FILE = "seen_messages.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS seen (
+            msg_id TEXT PRIMARY KEY
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def is_seen(msg_id: str) -> bool:
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM seen WHERE msg_id = ?", (msg_id,))
+    result = cursor.fetchone()
+    conn.close()
+    return result is not None
+
+def mark_seen(msg_id: str):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO seen (msg_id) VALUES (?)", (msg_id,))
+    conn.commit()
+    conn.close()
 
 # --- ИНИЦИАЛИЗАЦИЯ БОТА ---
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
 
-
 # --- КОМАНДЫ ---
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        "👋 Привет! Я слежу за каналами на предмет улучшений подарков/NFT.\n"
-        "Команды: /start, /help, /channels"
+        f"👋 Привет! Я бот {bot.username}.\n"
+        "Я слежу за каналами на предмет улучшений подарков/NFT.\n\n"
+        "Команды:\n/start — запуск\n/help — помощь\n/channels — список каналов"
     )
-
 
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
@@ -62,7 +90,6 @@ async def cmd_help(message: types.Message):
         "/channels — список отслеживаемых каналов"
     )
 
-
 @dp.message(Command("channels"))
 async def cmd_channels(message: types.Message):
     if not CHANNELS_LIST:
@@ -71,10 +98,8 @@ async def cmd_channels(message: types.Message):
     text = "📡 Отслеживаемые каналы:\n" + "\n".join(f"• @{ch}" for ch in CHANNELS_LIST)
     await message.answer(text)
 
-
-# --- ПАРСИНГ (заготовка) ---
+# --- ПАРСИНГ ---
 def fetch_channel_page(channel: str) -> str | None:
-    """Пытается получить публичную страницу канала через t.me/s/<channel>."""
     url = f"https://t.me/s/{channel}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -84,9 +109,7 @@ def fetch_channel_page(channel: str) -> str | None:
         logger.warning("Не удалось получить %s: %s", url, e)
         return None
 
-
 def parse_messages(html: str) -> list[dict]:
-    """Извлекает сообщения из HTML публичной страницы t.me/s/<channel>."""
     soup = BeautifulSoup(html, "html.parser")
     messages = []
     for block in soup.select("div.tgme_widget_message"):
@@ -98,26 +121,26 @@ def parse_messages(html: str) -> list[dict]:
         messages.append({"id": data_post, "text": text})
     return messages
 
-
 def is_relevant(text: str) -> bool:
     lower = text.lower()
     has_upgrade = any(k in lower for k in UPGRADE_KEYWORDS)
     has_gift = any(k in lower for k in GIFT_KEYWORDS)
     return has_upgrade and has_gift
 
-
+# --- МОНИТОРИНГ ---
 async def monitor_channels():
-    """Фоновый цикл: раз в N секунд проверяет каналы и шлёт уведомления."""
-    # ID чата, куда слать уведомления — задай через переменную окружения NOTIFY_CHAT_ID
     notify_chat_id = os.getenv("NOTIFY_CHAT_ID")
     if not notify_chat_id:
-        logger.warning("NOTIFY_CHAT_ID не задан — уведомления отправляться не будут.")
+        logger.warning("⚠️ NOTIFY_CHAT_ID не задан — уведомления отправляться не будут.")
     else:
         try:
             notify_chat_id = int(notify_chat_id)
         except ValueError:
-            logger.error("NOTIFY_CHAT_ID должен быть числом. Уведомления отключены.")
+            logger.error("❌ NOTIFY_CHAT_ID должен быть числом. Уведомления отключены.")
             notify_chat_id = None
+
+    init_db()
+    logger.info("Запущен мониторинг каналов...")
 
     while True:
         for channel in CHANNELS_LIST:
@@ -125,15 +148,17 @@ async def monitor_channels():
             if not html:
                 continue
 
-            for msg in parse_messages(html):
-                key = f"{channel}:{msg['id']}"
-                if key in already_shown:
+            messages = parse_messages(html)
+            for msg in messages:
+                msg_id = msg["id"]
+                if not msg_id or is_seen(msg_id):
                     continue
+
                 if not is_relevant(msg["text"]):
                     continue
 
-                already_shown.add(key)
-                logger.info("Найдено релевантное сообщение: %s", key)
+                mark_seen(msg_id)
+                logger.info("Найдено: %s", msg_id)
 
                 if notify_chat_id:
                     try:
@@ -142,11 +167,11 @@ async def monitor_channels():
                             f"🔔 @{channel}\n\n{msg['text'][:3500]}"
                         )
                     except Exception as e:
-                        logger.error("Ошибка отправки уведомления: %s", e)
+                        logger.error("Ошибка отправки: %s", e)
 
-        await asyncio.sleep(120)  # раз в 2 минуты
+        await asyncio.sleep(120) # проверка каждые 2 минуты
 
-
+# --- ЗАПУСК ---
 async def set_commands():
     await bot.set_my_commands([
         BotCommand(command="start", description="Запуск"),
@@ -154,15 +179,11 @@ async def set_commands():
         BotCommand(command="channels", description="Список каналов"),
     ])
 
-
 async def main():
     await set_commands()
-    logger.info("Бот запущен. Каналы: %s", ", ".join(CHANNELS_LIST))
-    # запускаем мониторинг в фоне
+    logger.info("Бот @%s запущен. Каналы: %s", bot.username, ", ".join(CHANNELS_LIST))
     asyncio.create_task(monitor_channels())
-    # стартуем polling
     await dp.start_polling(bot)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
