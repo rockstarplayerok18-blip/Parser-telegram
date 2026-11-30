@@ -28,6 +28,9 @@ CHANNELS_LIST = [ch.strip().lstrip("@") for ch in CHANNELS_LIST if ch.strip()]
 UPGRADE_KEYWORDS = ["улучшил", "улучшение", "апгрейд", "upgrade", "upgraded", "повысил"]
 GIFT_KEYWORDS = ["подарок", "подарки", "gift", "gifts", "nft", "unique", "collectible"]
 
+# Регулярка для поиска юзернеймов (тегов) в тексте
+USERNAME_RE = re.compile(r"@[A-Za-z0-9_]{4,32}")
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -127,6 +130,10 @@ def is_relevant(text: str) -> bool:
     has_gift = any(k in lower for k in GIFT_KEYWORDS)
     return has_upgrade and has_gift
 
+def extract_usernames(text: str) -> list[str]:
+    """Ищет все @username в тексте"""
+    return USERNAME_RE.findall(text)
+
 # --- МОНИТОРИНГ ---
 async def monitor_channels():
     notify_chat_id = os.getenv("NOTIFY_CHAT_ID")
@@ -160,11 +167,22 @@ async def monitor_channels():
                 mark_seen(msg_id)
                 logger.info("Найдено: %s", msg_id)
 
+                # Извлекаем юзернеймы
+                usernames = extract_usernames(msg["text"])
+                usernames_str = ""
+                if usernames:
+                    # Убираем дубликаты и объединяем через запятую
+                    unique_users = list(set(usernames))
+                    usernames_str = "\n\n👤 **Кто улучшил:** " + ", ".join(unique_users)
+                else:
+                    usernames_str = "\n\n👤 *Пользователь не указан явно (нет тега)*"
+
                 if notify_chat_id:
                     try:
                         await bot.send_message(
                             notify_chat_id,
-                            f"🔔 @{channel}\n\n{msg['text'][:3500]}"
+                            f"🔔 Новое улучшение в @{channel}\n\n{msg['text'][:3000]}{usernames_str}",
+                            parse_mode="Markdown"
                         )
                     except Exception as e:
                         logger.error("Ошибка отправки: %s", e)
