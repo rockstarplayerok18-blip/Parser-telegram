@@ -19,14 +19,12 @@ if not API_TOKEN:
         "❌ API_TOKEN не задан! Добавь переменную API_TOKEN в Railway → Variables."
     )
 
-# Каналы, которые парсим
 CHANNELS_LIST = os.getenv(
     "CHANNELS_LIST",
     "nft_gifts,gift_exchange,nft_trading,star_gram,gift_bot"
 ).split(",")
 CHANNELS_LIST = [ch.strip().lstrip("@") for ch in CHANNELS_LIST if ch.strip()]
 
-# Ключевые слова
 UPGRADE_KEYWORDS = ["улучшил", "улучшение", "апгрейд", "upgrade", "upgraded", "повысил"]
 GIFT_KEYWORDS = ["подарок", "подарки", "gift", "gifts", "nft", "unique", "collectible"]
 
@@ -39,7 +37,7 @@ HEADERS = {
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# --- БАЗА ДАННЫХ (чтобы не спамить после рестарта) ---
+# --- БАЗА ДАННЫХ ---
 DB_FILE = "seen_messages.db"
 
 def init_db():
@@ -76,9 +74,11 @@ dp = Dispatcher()
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        f"👋 Привет! Я бот {bot.username}.\n"
-        "Я слежу за каналами на предмет улучшений подарков/NFT.\n\n"
-        "Команды:\n/start — запуск\n/help — помощь\n/channels — список каналов"
+        "👋 Привет! Я бот для отслеживания улучшений подарков и NFT в Telegram.\n\n"
+        "Команды:\n"
+        "/start — запуск\n"
+        "/help — помощь\n"
+        "/channels — список отслеживаемых каналов"
     )
 
 @dp.message(Command("help"))
@@ -169,7 +169,7 @@ async def monitor_channels():
                     except Exception as e:
                         logger.error("Ошибка отправки: %s", e)
 
-        await asyncio.sleep(120) # проверка каждые 2 минуты
+        await asyncio.sleep(120)  # проверка каждые 2 минуты
 
 # --- ЗАПУСК ---
 async def set_commands():
@@ -181,7 +181,7 @@ async def set_commands():
 
 async def main():
     await set_commands()
-    logger.info("Бот @%s запущен. Каналы: %s", bot.username, ", ".join(CHANNELS_LIST))
+    logger.info("Бот запущен. Каналы: %s", ", ".join(CHANNELS_LIST))
     asyncio.create_task(monitor_channels())
     await dp.start_polling(bot)
 
