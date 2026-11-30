@@ -28,7 +28,6 @@ CHANNELS_LIST = [ch.strip().lstrip("@") for ch in CHANNELS_LIST if ch.strip()]
 UPGRADE_KEYWORDS = ["улучшил", "улучшение", "апгрейд", "upgrade", "upgraded", "повысил"]
 GIFT_KEYWORDS = ["подарок", "подарки", "gift", "gifts", "nft", "unique", "collectible"]
 
-# Регулярка для поиска юзернеймов (тегов) в тексте
 USERNAME_RE = re.compile(r"@[A-Za-z0-9_]{4,32}")
 
 HEADERS = {
@@ -81,7 +80,8 @@ async def cmd_start(message: types.Message):
         "Команды:\n"
         "/start — запуск\n"
         "/help — помощь\n"
-        "/channels — список отслеживаемых каналов"
+        "/channels — список каналов\n"
+        "/parser — получить до 10 юзернеймов, недавно улучшивших подарки"
     )
 
 @dp.message(Command("help"))
@@ -90,7 +90,8 @@ async def cmd_help(message: types.Message):
         "Команды:\n"
         "/start — запуск\n"
         "/help — помощь\n"
-        "/channels — список отслеживаемых каналов"
+        "/channels — список каналов\n"
+        "/parser — получить до 10 юзернеймов, недавно улучшивших подарки"
     )
 
 @dp.message(Command("channels"))
@@ -131,8 +132,64 @@ def is_relevant(text: str) -> bool:
     return has_upgrade and has_gift
 
 def extract_usernames(text: str) -> list[str]:
-    """Ищет все @username в тексте"""
     return USERNAME_RE.findall(text)
+
+# --- СБОР 10 ЮЗЕРНЕЙМОВ ---
+async def get_recent_usernames(limit: int = 10) -> list[str]:
+    """Собирает до `limit` уникальных юзернеймов из свежих постов с апгрейдами."""
+    usernames = set()
+    
+    for channel in CHANNELS_LIST:
+        if len(usernames) >= limit:
+            break
+            
+        html = await asyncio.to_thread(fetch_channel_page, channel)
+        if not html:
+            continue
+            
+        messages = parse_messages(html)
+        # Идем по сообщениям (от новых к старым)
+        for msg in reversed(messages):
+            if len(usernames) >= limit:
+                break
+                
+            if not is_relevant(msg["text"]):
+                continue
+                
+            found = extract_usernames(msg["text"])
+            for u in found:
+                usernames.add(u)
+                if len(usernames) >= limit:
+                    break
+                    
+    return list(usernames)
+
+@dp.message(Command("parser"))
+async def cmd_parser(message: types.Message):
+    # Отправляем сообщение о начале поиска, чтобы пользователь не думал, что бот завис
+    status_msg = await message.answer("⏳ Ищу юзернеймы недавних улучшений, подожди немного...")
+    
+    try:
+        found_users = await get_recent_usernames(limit=10)
+        
+        if not found_users:
+            await status_msg.edit_text(
+                "😔 Не удалось найти ни одного юзернейма в свежих постах.\n"
+                "Возможно, в каналах давно не было апгрейдов или люди не пишут теги."
+            )
+            return
+            
+        text = "👤 **Недавно улучшили подарки:**\n\n"
+        for i, user in enumerate(found_users, 1):
+            text += f"{i}. {user}\n"
+            
+        text += f"\n_Найдено: {len(found_users)} из 10 возможных._"
+        
+        await status_msg.edit_text(text, parse_mode="Markdown")
+        
+    except Exception as e:
+        logger.error("Ошибка в команде /parser: %s", e)
+        await status_msg.edit_text("❌ Произошла ошибка при поиске. Попробуй позже.")
 
 # --- МОНИТОРИНГ ---
 async def monitor_channels():
@@ -167,11 +224,9 @@ async def monitor_channels():
                 mark_seen(msg_id)
                 logger.info("Найдено: %s", msg_id)
 
-                # Извлекаем юзернеймы
                 usernames = extract_usernames(msg["text"])
                 usernames_str = ""
                 if usernames:
-                    # Убираем дубликаты и объединяем через запятую
                     unique_users = list(set(usernames))
                     usernames_str = "\n\n👤 **Кто улучшил:** " + ", ".join(unique_users)
                 else:
@@ -187,7 +242,7 @@ async def monitor_channels():
                     except Exception as e:
                         logger.error("Ошибка отправки: %s", e)
 
-        await asyncio.sleep(120)  # проверка каждые 2 минуты
+        await asyncio.sleep(120)
 
 # --- ЗАПУСК ---
 async def set_commands():
@@ -195,6 +250,7 @@ async def set_commands():
         BotCommand(command="start", description="Запуск"),
         BotCommand(command="help", description="Помощь"),
         BotCommand(command="channels", description="Список каналов"),
+        BotCommand(command="parser", description="10 юзернеймов с улучшениями"),
     ])
 
 async def main():
