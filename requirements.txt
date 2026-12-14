@@ -1,4 +1,2 @@
-aiogram>=3.4
-beautifulsoup4
-requests
-telethon
+telethon==1.36.0
+aiosqlite==0.20.0
