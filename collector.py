@@ -1,6 +1,9 @@
 import asyncio
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.errors import (
+    FloodWaitError, SessionPasswordNeededError,
+    PhoneCodeInvalidError, PasswordHashInvalidError
+)
 
 from config import (
     API_ID, API_HASH, SESSION, SOURCES,
@@ -14,24 +17,41 @@ class Collector:
         self.db = db
         self.client = TelegramClient(SESSION, API_ID, API_HASH)
         self.sem = asyncio.Semaphore(MAX_CONCURRENT)
+        self.logged_in = False
 
-    async def login_if_needed(self):
+    async def connect_if_possible(self):
+        await self.client.connect()
+        self.logged_in = await self.client.is_user_authorized()
+        if self.logged_in:
+            await self.start_listening()
+
+    async def login_send_code(self, phone: str):
         await self.client.connect()
         if await self.client.is_user_authorized():
-            print("[*] Уже авторизован, сессия загружена.")
-            return
-
-        # Вход по номеру
-        phone = input("Введите номер телефона (например, +79991234567): ").strip()
+            self.logged_in = True
+            return "already"
         await self.client.send_code_request(phone)
+        return "code_sent"
+
+    async def login_code(self, phone: str, code: str):
         try:
-            code = input("Введите код из Telegram: ").strip()
             await self.client.sign_in(phone, code)
         except SessionPasswordNeededError:
-            # Если включена 2FA
-            password = input("Введите пароль 2FA: ").strip()
+            return "need_password"
+        except PhoneCodeInvalidError:
+            return "bad_code"
+        self.logged_in = True
+        await self.start_listening()
+        return "ok"
+
+    async def login_password(self, password: str):
+        try:
             await self.client.sign_in(password=password)
-        print("[*] Авторизация успешна, сессия сохранена.")
+        except PasswordHashInvalidError:
+            return "bad_password"
+        self.logged_in = True
+        await self.start_listening()
+        return "ok"
 
     async def process(self, event, source_type):
         async with self.sem:
@@ -71,9 +91,7 @@ class Collector:
         except Exception as e:
             print(f"[!] backfill error {channel}: {e}")
 
-    async def run(self):
-        await self.login_if_needed()
-
+    async def start_listening(self):
         for stype, chans in SOURCES.items():
             for ch in chans:
                 async def handler(event, _st=stype):
@@ -86,4 +104,3 @@ class Collector:
                 await self.backfill(ch, stype)
 
         print("[*] live listening...")
-        await self.client.run_until_disconnected()
