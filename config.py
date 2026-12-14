@@ -2,10 +2,11 @@ import os
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-SESSION = os.environ.get("SESSION", "tracker")
 
-# Каналы через запятую: mrkt=chan1,chan2;tounel=chan3;other=chan4
-SOURCES_RAW = os.environ.get("SOURCES", "mrkt=;tounel=;other=")
+SESSION = os.getenv("SESSION", "/app/tracker")
+DB_PATH = os.getenv("DB_PATH", "/app/gifts.db")
+
+SOURCES_RAW = os.getenv("SOURCES", "mrkt=;tounel=;other=")
 
 def _parse_sources(raw: str):
     out = {}
@@ -18,7 +19,7 @@ def _parse_sources(raw: str):
 
 SOURCES = _parse_sources(SOURCES_RAW)
 
-CHEAP_THRESHOLD = float(os.environ.get("CHEAP_THRESHOLD", "5.0"))
-RECENT_MINUTES = int(os.environ.get("RECENT_MINUTES", "60"))
-BACKFILL_LIMIT = int(os.environ.get("BACKFILL_LIMIT", "200"))
-MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "5"))
+CHEAP_THRESHOLD = float(os.getenv("CHEAP_THRESHOLD", "5.0"))
+RECENT_MINUTES = int(os.getenv("RECENT_MINUTES", "60"))
+BACKFILL_LIMIT = int(os.getenv("BACKFILL_LIMIT", "200"))
+MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "5"))
