@@ -1,4 +1,6 @@
+import os
 import aiosqlite
+from config import DB_PATH
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS gifts (
@@ -22,8 +24,9 @@ CREATE INDEX IF NOT EXISTS idx_username ON gifts(username);
 CREATE INDEX IF NOT EXISTS idx_source_type ON gifts(source_type);
 """
 
-async def init_db(path="gifts.db"):
-    db = await aiosqlite.connect(path)
+async def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    db = await aiosqlite.connect(DB_PATH)
     await db.executescript(SCHEMA)
     await db.commit()
     return db
