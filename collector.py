@@ -1,6 +1,6 @@
 import asyncio
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, SessionPasswordNeededError
 
 from config import (
     API_ID, API_HASH, SESSION, SOURCES,
@@ -14,6 +14,24 @@ class Collector:
         self.db = db
         self.client = TelegramClient(SESSION, API_ID, API_HASH)
         self.sem = asyncio.Semaphore(MAX_CONCURRENT)
+
+    async def login_if_needed(self):
+        await self.client.connect()
+        if await self.client.is_user_authorized():
+            print("[*] Уже авторизован, сессия загружена.")
+            return
+
+        # Вход по номеру
+        phone = input("Введите номер телефона (например, +79991234567): ").strip()
+        await self.client.send_code_request(phone)
+        try:
+            code = input("Введите код из Telegram: ").strip()
+            await self.client.sign_in(phone, code)
+        except SessionPasswordNeededError:
+            # Если включена 2FA
+            password = input("Введите пароль 2FA: ").strip()
+            await self.client.sign_in(password=password)
+        print("[*] Авторизация успешна, сессия сохранена.")
 
     async def process(self, event, source_type):
         async with self.sem:
@@ -54,7 +72,7 @@ class Collector:
             print(f"[!] backfill error {channel}: {e}")
 
     async def run(self):
-        await self.client.start()
+        await self.login_if_needed()
 
         for stype, chans in SOURCES.items():
             for ch in chans:
