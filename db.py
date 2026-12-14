@@ -1,44 +1,34 @@
 import os
-import aiosqlite
-from config import DB_PATH
+from telethon.sessions import StringSession
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS gifts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT,
-    user_id INTEGER,
-    gift_name TEXT,
-    model TEXT,
-    background TEXT,
-    pattern TEXT,
-    event_type TEXT,
-    price REAL,
-    source TEXT,
-    source_type TEXT,
-    msg_id INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(source, msg_id)
-);
-CREATE INDEX IF NOT EXISTS idx_event_time ON gifts(event_type, created_at);
-CREATE INDEX IF NOT EXISTS idx_username ON gifts(username);
-CREATE INDEX IF NOT EXISTS idx_source_type ON gifts(source_type);
-"""
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
 
-async def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    db = await aiosqlite.connect(DB_PATH)
-    await db.executescript(SCHEMA)
-    await db.commit()
-    return db
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-async def save_gift(db, rec):
-    await db.execute(
-        """INSERT OR IGNORE INTO gifts
-        (username,user_id,gift_name,model,background,pattern,
-         event_type,price,source,source_type,msg_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (rec["username"], rec["user_id"], rec["gift_name"], rec["model"],
-         rec["background"], rec["pattern"], rec["event_type"], rec["price"],
-         rec["source"], rec["source_type"], rec["msg_id"]),
-    )
-    await db.commit()
+SESSION_STRING = os.getenv("SESSION_STRING", "")
+if SESSION_STRING:
+    SESSION = StringSession(SESSION_STRING)
+else:
+    SESSION = os.getenv("SESSION", "/app/tracker")
+
+DB_PATH = os.getenv("DB_PATH", "/app/gifts.db")
+
+SOURCES_RAW = os.getenv("SOURCES", "mrkt=;tounel=;other=")
+
+def _parse_sources(raw: str):
+    out = {}
+    for part in raw.split(";"):
+        if not part.strip():
+            continue
+        name, _, chans = part.partition("=")
+        out[name.strip()] = [c.strip() for c in chans.split(",") if c.strip()]
+    return out
+
+SOURCES = _parse_sources(SOURCES_RAW)
+
+CHEAP_THRESHOLD = float(os.getenv("CHEAP_THRESHOLD", "5.0"))
+RECENT_MINUTES = int(os.getenv("RECENT_MINUTES", "60"))
+BACKFILL_LIMIT = int(os.getenv("BACKFILL_LIMIT", "200"))
+MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "5"))
