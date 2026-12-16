@@ -1,5 +1,3 @@
 python-telegram-bot==21.10
-websockets==12.0
 aiosqlite
-python-telegram-bot
-Telethon
+Telethon==1.36.0
