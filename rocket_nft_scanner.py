@@ -21,9 +21,12 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 SESSION_B64 = os.getenv("SESSION_B64", "")
+TONAPI_KEY = os.getenv("TONAPI_KEY", "")
 
 MAX_PRICE_TON = 30.0
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
+TONAPI = "https://tonapi.io/v2"
+FRAGMENT_BASE = "https://fragment.com"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -44,6 +47,11 @@ async def init_db():
             "user_id INTEGER, username TEXT UNIQUE, first_name TEXT, "
             "price_ton REAL DEFAULT 0, "
             "is_ru INTEGER DEFAULT 0, shown INTEGER DEFAULT 0, "
+            "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS resolved_addrs ("
+            "address TEXT PRIMARY KEY, username TEXT, "
             "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
         for ddl in (
@@ -97,6 +105,56 @@ async def save_owner(username, user_id=None, first_name="", price=0, is_ru=0):
             return False
 
 
+async def save_resolved(address, username):
+    async with aiosqlite.connect(DB_PATH) as db:
+        try:
+            await db.execute(
+                "INSERT OR REPLACE INTO resolved_addrs (address, username) "
+                "VALUES (?,?)",
+                (address, username or ""),
+            )
+            await db.commit()
+        except Exception:
+            pass
+
+
+async def get_resolved(address):
+    async with aiosqlite.connect(DB_PATH) as db:
+        row = await db.execute(
+            "SELECT username FROM resolved_addrs WHERE address=?", (address,)
+        )
+        r = await row.fetchone()
+        return r[0] if r else None
+
+
+def _http_get(url: str, headers_extra=None, timeout: int = 25) -> str:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/json,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if headers_extra:
+        headers.update(headers_extra)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def _http_get_json(url: str, headers_extra=None, timeout: int = 25):
+    raw = _http_get(url, headers_extra=headers_extra, timeout=timeout)
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _tonapi_headers():
+    h = {"Accept": "application/json"}
+    if TONAPI_KEY:
+        h["Authorization"] = f"Bearer {TONAPI_KEY}"
+    return h
+
+
 def _is_ru_text(text: str) -> bool:
     if not text:
         return False
@@ -105,81 +163,44 @@ def _is_ru_text(text: str) -> bool:
     return cyr >= 2 and cyr >= lat
 
 
-def _http_post(url: str, payload: dict, headers_extra=None, timeout: int = 25):
-    data = json.dumps(payload).encode("utf-8")
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Origin": "https://getgems.io",
-        "Referer": "https://getgems.io/",
-    }
-    if headers_extra:
-        headers.update(headers_extra)
-    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+def _extract_username_from_html(html: str):
+    for m in re.finditer(r"@([A-Za-z][A-Za-z0-9_]{3,31})", html):
+        return m.group(1)
+    for m in re.finditer(r"t\.me/([A-Za-z][A-Za-z0-9_]{3,31})", html):
+        u = m.group(1)
+        if u.lower() not in ("nft", "fragment", "telegram"):
+            return u
+    return None
 
 
-async def fetch_cheap_nfts(limit: int = 100):
-    """Берём дешёвые NFT (<= 30 TON) с GetGems GraphQL."""
-    query = """
-    query CheapNfts($maxPrice: BigInt!) {
-      alphaSearch(limit: 50, cursor: null, query: "", filter: { price: { lte: $maxPrice } }) {
-        items {
-          ... on NftItem {
-            id
-            name
-            address
-            sale { price { value } }
-            owner { address name }
-          }
-        }
-      }
-    }
-    """
-    max_nanoton = int(MAX_PRICE_TON * 1_000_000_000)
-    try:
-        data = await asyncio.to_thread(
-            _http_post,
-            "https://api.getgems.io/graphql",
-            {"query": query, "variables": {"maxPrice": str(max_nanoton)}},
-        )
-    except Exception as e:
-        log.warning("GetGems error: %s", e)
-        return []
-
-    arr = (
-        (data.get("data") or {})
-        .get("alphaSearch", {})
-        .get("items", [])
-    )
-    log.info("GetGems cheap nfts: %d", len(arr))
-
-    out = []
-    for it in arr:
-        sale = it.get("sale") or {}
-        price_obj = sale.get("price") or {}
+async def fetch_tonapi_nft_items(limit: int = 100):
+    """Берём NFT-предметы через TonAPI с ключом."""
+    items = []
+    # 1) Список NFT-предметов (общий)
+    urls = [
+        f"{TONAPI}/nfts/items?limit={limit}",
+        f"{TONAPI}/nfts/collections?limit=50",
+    ]
+    for url in urls:
         try:
-            price_ton = float(price_obj.get("value", 0)) / 1_000_000_000.0
-        except Exception:
-            price_ton = 0.0
-        if price_ton <= 0 or price_ton > MAX_PRICE_TON:
+            data = await asyncio.to_thread(
+                _http_get_json, url, _tonapi_headers()
+            )
+        except Exception as e:
+            log.warning("TonAPI %s: %s", url, e)
             continue
-        owner = it.get("owner") or {}
-        addr = owner.get("address") if isinstance(owner, dict) else None
-        name = owner.get("name") if isinstance(owner, dict) else None
-        if not addr and not name:
-            continue
-        out.append(
-            {
-                "address": addr,
-                "name": name,
-                "price": price_ton,
-                "nft": it.get("name"),
-            }
-        )
-    return out
+        if isinstance(data, dict):
+            arr = data.get("nft_items") or data.get("items") or data.get("nft_collections") or []
+        elif isinstance(data, list):
+            arr = data
+        else:
+            arr = []
+        log.info("TonAPI %s -> %d", url, len(arr))
+        items.extend(arr)
+        await asyncio.sleep(1.0)
+        if items:
+            break
+    return items
 
 
 class ScannerUserbot:
@@ -197,6 +218,48 @@ class ScannerUserbot:
             raise RuntimeError("Сессия не авторизована.")
         me = await self.client.get_me()
         log.info("Userbot запущен как %s (id=%s)", me.username, me.id)
+
+    async def resolve_address_to_username(self, address: str):
+        if not address:
+            return None
+        cached = await get_resolved(address)
+        if cached is not None:
+            return cached or None
+        # TonAPI account
+        try:
+            data = await asyncio.to_thread(
+                _http_get_json,
+                f"{TONAPI}/accounts/{urllib.parse.quote(address)}",
+                _tonapi_headers(),
+            )
+            if isinstance(data, dict):
+                name = data.get("name") or ""
+                if name.startswith("@"):
+                    u = name[1:]
+                    await save_resolved(address, u)
+                    return u
+                for k in ("telegram", "username", "tg_username"):
+                    v = data.get(k)
+                    if isinstance(v, str) and v:
+                        u = v.lstrip("@")
+                        await save_resolved(address, u)
+                        return u
+        except Exception:
+            pass
+        # Fragment search
+        try:
+            q = urllib.parse.quote(address)
+            html = await asyncio.to_thread(
+                _http_get, f"{FRAGMENT_BASE}/search?query={q}"
+            )
+            u = _extract_username_from_html(html)
+            if u:
+                await save_resolved(address, u)
+                return u
+        except Exception:
+            pass
+        await save_resolved(address, "")
+        return None
 
     async def get_user_info(self, username: str):
         try:
@@ -231,8 +294,8 @@ class ScannerUserbot:
 
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        items = await fetch_cheap_nfts(limit=100)
-        log.info("Cheap items: %d", len(items))
+        items = await fetch_tonapi_nft_items(limit=100)
+        log.info("NFT items total: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
@@ -241,22 +304,41 @@ class ScannerUserbot:
         for it in items:
             if len(result) >= limit:
                 break
-            uname = it.get("name")
-            if isinstance(uname, str) and uname:
-                uname = uname.lstrip("@")
-            else:
+            if not isinstance(it, dict):
                 continue
-            if uname in shown:
+            owner_obj = it.get("owner") or {}
+            addr = owner_obj.get("address") if isinstance(owner_obj, dict) else None
+            name = owner_obj.get("name") if isinstance(owner_obj, dict) else None
+            if not addr and not name:
+                addr = it.get("owner_address")
+                name = it.get("owner_name")
+            if not addr and not name:
                 continue
+
+            uname = None
+            if isinstance(name, str) and name:
+                uname = name.lstrip("@")
+            if not uname:
+                uname = await self.resolve_address_to_username(addr)
+            if not uname or uname in shown:
+                continue
+
             info = await self.get_user_info(uname)
             if not info:
                 await asyncio.sleep(0.4)
                 continue
+
+            price_ton = 0.0
+            try:
+                price_ton = float(it.get("price", 0)) / 1_000_000_000.0
+            except Exception:
+                pass
+
             await save_owner(
                 info["username"],
                 user_id=info["id"],
                 first_name=info["first_name"],
-                price=it["price"],
+                price=price_ton,
                 is_ru=info["is_ru"],
             )
             async with aiosqlite.connect(DB_PATH) as db:
@@ -268,7 +350,7 @@ class ScannerUserbot:
             result.append(
                 {
                     "username": info["username"],
-                    "price": it["price"],
+                    "price": price_ton,
                     "is_ru": info["is_ru"],
                 }
             )
@@ -285,8 +367,8 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER (дешёвые NFT)\n\n"
-        "/parser — 10 новых юзов с NFT ≤ 30 TON\n"
+        "ROCKET NFT PARSER (TonAPI)\n\n"
+        "/parser — 10 новых юзов с NFT\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
@@ -301,7 +383,7 @@ async def cmd_parser(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    await update.message.reply_text("Ищу 10 новых юзов с дешёвыми NFT...")
+    await update.message.reply_text("Ищу 10 новых юзов с NFT через TonAPI...")
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
@@ -311,7 +393,8 @@ async def cmd_parser(update, context):
     lines = [f"Найдено новых: {len(res)}"]
     for i, u in enumerate(res, 1):
         mark = " 🇷🇺" if u.get("is_ru") else ""
-        lines.append(f"{i}. @{u['username']} — {u['price']:.1f} TON{mark}")
+        price = f" — {u['price']:.1f} TON" if u.get("price") else ""
+        lines.append(f"{i}. @{u['username']}{price}{mark}")
     lines.append("\nНаписать: /pm @username текст")
     await update.message.reply_text("\n".join(lines))
 
@@ -338,7 +421,8 @@ async def cmd_owners(update, context):
     lines = [f"Юзы {offset + 1}–{offset + len(rows)}:"]
     for uname, price, is_ru in rows:
         mark = " 🇷🇺" if is_ru else ""
-        lines.append(f"• @{uname} — {price:.1f} TON{mark}")
+        price_s = f" — {price:.1f} TON" if price else ""
+        lines.append(f"• @{uname}{price_s}{mark}")
     lines.append(f"\nСледующие: /owners {offset + 10}")
     await update.message.reply_text("\n".join(lines))
 
@@ -413,7 +497,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER (дешёвые NFT) запущен")
+    log.info("ROCKET NFT PARSER (TonAPI) запущен")
     try:
         await asyncio.Event().wait()
     finally:
