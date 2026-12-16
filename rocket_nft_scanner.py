@@ -27,12 +27,7 @@ SCANNING = False
 SCAN_MODE = "both"
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
 
-FRAGMENT_BASE = "https://fragment.com"
-FRAGMENT_SOURCES = [
-    f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
-    f"{FRAGMENT_BASE}/usernames?sort=price_asc&filter=listed",
-    f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
-]
+GETGEMS_GRAPHQL = "https://api.getgems.io/graphql"
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -103,178 +98,120 @@ async def save_owner(username, nft_name, price, link, user_id=None):
         await db.commit()
 
 
-def _http_get(url: str, timeout: int = 25) -> str:
+def _http_post_json(url: str, payload: dict, timeout: int = 25):
+    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
+        data=data,
+        method="POST",
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Origin": "https://getgems.io",
+            "Referer": "https://getgems.io/",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+        raw = resp.read().decode("utf-8", errors="ignore")
+    return json.loads(raw)
 
 
-def _extract_json_blocks(html: str):
-    blocks = []
-    for m in re.finditer(
-        r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
-        html,
-        re.S | re.I,
-    ):
-        blocks.append(m.group(1))
-    m = re.search(
-        r'<script[^>]*id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-        html,
-        re.S | re.I,
-    )
-    if m:
-        blocks.append(m.group(1))
-    for m in re.finditer(
-        r'window\.__[A-Z_]+__\s*=\s*(\{.*?\});',
-        html,
-        re.S,
-    ):
-        blocks.append(m.group(1))
-    return blocks
+def _nanoton_to_ton(v) -> Optional[float]:
+    try:
+        return float(v) / 1_000_000_000.0
+    except Exception:
+        return None
 
 
-def _walk_json_for_items(obj, out):
-    if isinstance(obj, dict):
-        has_price = any(
-            k in obj and obj[k] not in (None, "", 0, "0")
-            for k in ("price", "salePrice", "amount", "buyPrice")
-        )
-        has_name = any(
-            k in obj and obj[k]
-            for k in ("name", "title", "slug", "number", "username")
-        )
-        if has_price and has_name:
-            out.append(obj)
-        for v in obj.values():
-            _walk_json_for_items(v, out)
-    elif isinstance(obj, list):
-        for v in obj:
-            _walk_json_for_items(v, out)
-
-
-def _parse_fragment_html(html: str):
-    items = []
-    raw_candidates = []
-    for block in _extract_json_blocks(html):
-        try:
-            data = json.loads(block)
-        except Exception:
-            continue
-        _walk_json_for_items(data, raw_candidates)
-
-    for it in raw_candidates:
-        price = None
-        for k in ("price", "salePrice", "amount", "buyPrice"):
-            if it.get(k) is not None:
-                try:
-                    price = float(it[k])
-                    break
-                except Exception:
-                    pass
-        if price is None:
-            continue
-
-        name = (
-            it.get("name")
-            or it.get("title")
-            or it.get("slug")
-            or it.get("username")
-            or it.get("number")
-        )
-        if not name:
-            continue
-        name = str(name)
-
-        link = it.get("url") or it.get("link")
-        if not link:
-            slug = it.get("slug") or name
-            low = (str(it.get("type") or "") + " " + name).lower()
-            if "username" in low or (name.isalnum() and not name.isdigit()):
-                link = f"{FRAGMENT_BASE}/username/{slug}"
-            elif name.isdigit():
-                link = f"{FRAGMENT_BASE}/number/{slug}"
-            else:
-                link = f"{FRAGMENT_BASE}/gift/{slug}"
-
-        owner = None
-        for k in ("owner", "ownerUsername", "username", "seller", "sellerUsername"):
-            v = it.get(k)
-            if isinstance(v, str) and v:
-                owner = v.lstrip("@")
-                break
-        if not owner and isinstance(it.get("owner"), dict):
-            o = it["owner"]
-            owner = o.get("username") or o.get("name")
-        uid = it.get("ownerId") or it.get("owner_id")
-        if isinstance(uid, dict):
-            uid = uid.get("id")
-
-        items.append(
-            {
-                "id": str(it.get("id") or name),
-                "name": name,
-                "price": price,
-                "currency": "TON",
-                "market": "fragment",
-                "link": link,
-                "owner": owner,
-                "owner_id": int(uid) if uid and str(uid).isdigit() else None,
+async def scan_getgems_once():
+    """Ищет NFT на GetGems с ценой <= MAX_PRICE_TON и сохраняет владельцев."""
+    query = """
+    query SearchItems($limit: Int!, $cursor: String) {
+      alphaSearch(limit: $limit, cursor: $cursor, query: "", filter: { price: { lte: 30000000000 } }) {
+        items {
+          ... on NftItem {
+            id
+            name
+            address
+            sale {
+              price { value }
             }
-        )
-
-    seen = set()
-    uniq = []
-    for it in items:
-        key = (it["link"], it["name"], it["price"])
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(it)
-    return uniq
-
-
-async def scan_fragment_once():
+            collection {
+              name
+            }
+            owner {
+              address
+              name
+            }
+          }
+        }
+        cursor
+      }
+    }
+    """
     total = 0
-    for url in FRAGMENT_SOURCES:
+    cursor = None
+    for _ in range(5):
         try:
-            html = await asyncio.to_thread(_http_get, url)
+            resp = await asyncio.to_thread(
+                _http_post_json,
+                GETGEMS_GRAPHQL,
+                {"query": query, "variables": {"limit": 50, "cursor": cursor}},
+            )
         except Exception as e:
-            log.warning("Fragment fetch %s: %s", url, e)
-            continue
-        items = _parse_fragment_html(html)
-        log.info("Fragment %s -> %d лотов", url, len(items))
+            log.warning("GetGems fetch error: %s", e)
+            break
+
+        data = resp.get("data") or {}
+        block = data.get("alphaSearch") or {}
+        items = block.get("items") or []
+        log.info("GetGems -> %d лотов", len(items))
+
         for it in items:
-            if it["price"] > MAX_PRICE_TON:
+            sale = it.get("sale") or {}
+            price_obj = sale.get("price") or {}
+            price_ton = _nanoton_to_ton(price_obj.get("value"))
+            if price_ton is None or price_ton > MAX_PRICE_TON:
                 continue
-            await save_nft(it)
-            if it["owner"]:
-                await save_owner(
-                    it["owner"],
-                    it["name"],
-                    it["price"],
-                    it["link"],
-                    it["owner_id"],
-                )
+
+            name = it.get("name") or it.get("address") or it.get("id")
+            address = it.get("address") or it.get("id")
+            link = f"https://getgems.io/nft/{address}" if address else "https://getgems.io/"
+            owner_obj = it.get("owner") or {}
+            owner = owner_obj.get("name") or owner_obj.get("address") or ""
+            owner = str(owner).lstrip("@") if owner else ""
+            uid = None
+
+            nft = {
+                "id": str(it.get("id") or address or name),
+                "name": str(name),
+                "price": price_ton,
+                "currency": "TON",
+                "market": "getgems",
+                "link": link,
+            }
+            await save_nft(nft)
+            if owner:
+                await save_owner(owner, str(name), price_ton, link, uid)
                 total += 1
-        await asyncio.sleep(1.5)
+
+        cursor = block.get("cursor")
+        if not cursor:
+            break
+        await asyncio.sleep(1.0)
+
     return total
 
 
-async def fragment_loop():
+async def scan_loop():
     while True:
         if SCANNING:
             try:
-                n = await scan_fragment_once()
-                log.info("Fragment: сохранено юзов за проход: %d", n)
+                n = await scan_getgems_once()
+                log.info("GetGems: сохранено владельцев за проход: %d", n)
             except Exception as e:
-                log.warning("fragment_loop: %s", e)
+                log.warning("scan_loop: %s", e)
         await asyncio.sleep(SCAN_INTERVAL)
 
 
@@ -382,8 +319,8 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT SCANNER (Fragment)\n\n"
-        "/scan — вкл. мониторинг Fragment\n"
+        "ROCKET NFT SCANNER (GetGems)\n\n"
+        "/scan — вкл. мониторинг GetGems\n"
         "/stop — выкл.\n"
         "/cheap /rare /both — режим\n"
         "/status — состояние\n"
@@ -391,7 +328,7 @@ async def cmd_start(update, context):
         "/owners — владельцы NFT ≤ 30 TON\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/scanuser <@username|id> — просканировать профиль\n"
-        "/fragment — разовый проход по Fragment"
+        "/fragment — разовый проход (GetGems)"
     )
 
 
@@ -400,9 +337,7 @@ async def cmd_scan(update, context):
     if not authorized(update):
         return
     SCANNING = True
-    await update.message.reply_text(
-        "Мониторинг включён (Fragment, цены ≤ 30 TON)."
-    )
+    await update.message.reply_text("Мониторинг включён (GetGems, цены ≤ 30 TON).")
 
 
 async def cmd_stop(update, context):
@@ -556,9 +491,9 @@ async def cmd_scanuser(update, context):
 async def cmd_fragment(update, context):
     if not authorized(update):
         return
-    await update.message.reply_text("Запускаю разовый проход по Fragment...")
-    n = await scan_fragment_once()
-    await update.message.reply_text(f"Готово. Юзов сохранено: {n}")
+    await update.message.reply_text("Запускаю разовый проход по GetGems...")
+    n = await scan_getgems_once()
+    await update.message.reply_text(f"Готово. Владельцев сохранено: {n}")
 
 
 async def main():
@@ -588,8 +523,8 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    asyncio.create_task(fragment_loop())
-    log.info("ROCKET NFT SCANNER (Fragment) запущен")
+    asyncio.create_task(scan_loop())
+    log.info("ROCKET NFT SCANNER (GetGems) запущен")
     try:
         await asyncio.Event().wait()
     finally:
