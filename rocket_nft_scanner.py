@@ -21,10 +21,7 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 SESSION_B64 = os.getenv("SESSION_B64", "")
 
-MAX_PRICE_TON = 30.0
-MIN_DISCOUNT = 20
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
-
 FRAGMENT_BASE = "https://fragment.com"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -142,6 +139,13 @@ def _extract_usernames_from_html(html: str):
     return list(users)
 
 
+def _extract_gift_slugs(html: str):
+    slugs = set()
+    for m in re.finditer(r'href="(/gift/[^"?#]+)"', html):
+        slugs.add(m.group(1))
+    return list(slugs)
+
+
 def _is_ru_text(text: str) -> bool:
     if not text:
         return False
@@ -151,20 +155,9 @@ def _is_ru_text(text: str) -> bool:
 
 
 def _has_gifts_in_tme_html(html: str) -> int:
-    """Ищет признаки подарков/коллекций в публичном t.me профиле."""
     low = html.lower()
-    markers = (
-        "tgme_gift",
-        "gift",
-        "collectible",
-        "saved_gifts",
-        "star",
-        "nft",
-    )
-    cnt = 0
-    for m in markers:
-        cnt += low.count(m)
-    return cnt
+    markers = ("tgme_gift", "gift", "collectible", "saved_gifts", "star", "nft")
+    return sum(low.count(m) for m in markers)
 
 
 class ScannerUserbot:
@@ -210,7 +203,6 @@ class ScannerUserbot:
         except Exception:
             pass
 
-        # Проверка публичного профиля t.me
         try:
             html = await asyncio.to_thread(
                 _http_get, f"https://t.me/{entity.username or username}"
@@ -238,12 +230,12 @@ class ScannerUserbot:
         }
 
     async def collect_candidates(self):
+        """Берём slug'и подарков и владельцев с Fragment Gift-страниц."""
         candidates = set()
+        # 1. Общие страницы подарков
         for url in (
             f"{FRAGMENT_BASE}/gifts?filter=listed",
             f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
-            f"{FRAGMENT_BASE}/usernames?sort=price_asc&filter=listed",
-            f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
         ):
             try:
                 html = await asyncio.to_thread(_http_get, url)
@@ -251,16 +243,24 @@ class ScannerUserbot:
                 log.warning("fragment fetch %s: %s", url, e)
                 continue
             candidates.update(_extract_usernames_from_html(html))
+            # 2. Для каждого найденного slug подарка — берём владельца
+            for slug in _extract_gift_slugs(html)[:20]:
+                try:
+                    ghtml = await asyncio.to_thread(
+                        _http_get, f"{FRAGMENT_BASE}{slug}"
+                    )
+                    candidates.update(_extract_usernames_from_html(ghtml))
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
             await asyncio.sleep(1.0)
         return candidates
 
     async def parse_and_verify(self, limit: int = 10):
-        """Возвращает до limit НОВЫХ (не shown) юзов с подарками."""
         result = []
         candidates = await self.collect_candidates()
         log.info("Кандидатов с Fragment: %d", len(candidates))
 
-        # исключаем тех, кого уже показывали
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
             shown = {r[0] for r in await row.fetchall()}
@@ -307,7 +307,7 @@ async def cmd_start(update, context):
     await update.message.reply_text(
         "ROCKET NFT PARSER\n\n"
         "/parser — 10 новых юзов с подарками/NFT\n"
-        "/owners — показать сохранённых (10 шт.)\n"
+        "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/status — состояние"
@@ -325,8 +325,7 @@ async def cmd_parser(update, context):
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
-            "Новых подтверждённых юзов не осталось. "
-            "Попробуй /reset или позже."
+            "Новых подтверждённых юзов не осталось. Попробуй /reset или позже."
         )
         return
     lines = [f"Найдено новых: {len(res)}"]
