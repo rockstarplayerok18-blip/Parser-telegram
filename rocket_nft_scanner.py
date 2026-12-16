@@ -127,7 +127,7 @@ async def get_resolved(address):
         return r[0] if r else None
 
 
-def _http_get(url: str, headers_extra=None, timeout: int = 25) -> str:
+def _http_get(url: str, headers_extra=None, timeout: int = 15) -> str:
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/json,application/xhtml+xml",
@@ -140,7 +140,7 @@ def _http_get(url: str, headers_extra=None, timeout: int = 25) -> str:
         return resp.read().decode("utf-8", errors="ignore")
 
 
-def _http_get_json(url: str, headers_extra=None, timeout: int = 25):
+def _http_get_json(url: str, headers_extra=None, timeout: int = 15):
     raw = _http_get(url, headers_extra=headers_extra, timeout=timeout)
     try:
         return json.loads(raw)
@@ -174,32 +174,62 @@ def _extract_username_from_html(html: str):
 
 
 async def fetch_tonapi_nft_items(limit: int = 100):
-    """Берём NFT-предметы через TonAPI с ключом."""
+    """Ищем коллекции Telegram Gifts и берём их NFT-предметы через TonAPI."""
     items = []
-    # 1) Список NFT-предметов (общий)
-    urls = [
-        f"{TONAPI}/nfts/items?limit={limit}",
-        f"{TONAPI}/nfts/collections?limit=50",
-    ]
-    for url in urls:
+
+    try:
+        data = await asyncio.to_thread(
+            _http_get_json,
+            f"{TONAPI}/nfts/collections?limit=100",
+            _tonapi_headers(),
+            15,
+        )
+    except Exception as e:
+        log.warning("TonAPI collections: %s", e)
+        return items
+
+    if isinstance(data, dict):
+        arr = data.get("nft_collections") or data.get("collections") or []
+    elif isinstance(data, list):
+        arr = data
+    else:
+        arr = []
+
+    gift_cols = []
+    for c in arr:
+        if not isinstance(c, dict):
+            continue
+        name = (c.get("name") or "").lower()
+        if "gift" in name or "telegram" in name:
+            addr = c.get("address")
+            if addr:
+                gift_cols.append(addr)
+    log.info("Gift collections: %d", len(gift_cols))
+
+    for col in gift_cols[:10]:
         try:
             data = await asyncio.to_thread(
-                _http_get_json, url, _tonapi_headers()
+                _http_get_json,
+                f"{TONAPI}/nfts/collections/{col}/items?limit={limit}&offset=0",
+                _tonapi_headers(),
+                15,
             )
         except Exception as e:
-            log.warning("TonAPI %s: %s", url, e)
+            log.warning("TonAPI items %s: %s", col, e)
             continue
         if isinstance(data, dict):
-            arr = data.get("nft_items") or data.get("items") or data.get("nft_collections") or []
+            arr2 = data.get("nft_items") or data.get("items") or []
         elif isinstance(data, list):
-            arr = data
+            arr2 = data
         else:
-            arr = []
-        log.info("TonAPI %s -> %d", url, len(arr))
-        items.extend(arr)
-        await asyncio.sleep(1.0)
-        if items:
+            arr2 = []
+        log.info("Collection %s -> %d items", col, len(arr2))
+        items.extend(arr2)
+        await asyncio.sleep(1.2)
+        if len(items) >= limit:
             break
+
+    log.info("NFT items total: %d", len(items))
     return items
 
 
@@ -225,12 +255,14 @@ class ScannerUserbot:
         cached = await get_resolved(address)
         if cached is not None:
             return cached or None
-        # TonAPI account
+
+        # TonAPI account metadata
         try:
             data = await asyncio.to_thread(
                 _http_get_json,
                 f"{TONAPI}/accounts/{urllib.parse.quote(address)}",
                 _tonapi_headers(),
+                15,
             )
             if isinstance(data, dict):
                 name = data.get("name") or ""
@@ -246,6 +278,7 @@ class ScannerUserbot:
                         return u
         except Exception:
             pass
+
         # Fragment search
         try:
             q = urllib.parse.quote(address)
@@ -258,6 +291,7 @@ class ScannerUserbot:
                 return u
         except Exception:
             pass
+
         await save_resolved(address, "")
         return None
 
@@ -306,12 +340,15 @@ class ScannerUserbot:
                 break
             if not isinstance(it, dict):
                 continue
+
             owner_obj = it.get("owner") or {}
-            addr = owner_obj.get("address") if isinstance(owner_obj, dict) else None
-            name = owner_obj.get("name") if isinstance(owner_obj, dict) else None
-            if not addr and not name:
+            if isinstance(owner_obj, dict):
+                addr = owner_obj.get("address")
+                name = owner_obj.get("name")
+            else:
                 addr = it.get("owner_address")
                 name = it.get("owner_name")
+
             if not addr and not name:
                 continue
 
