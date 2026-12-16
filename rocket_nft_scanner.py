@@ -23,8 +23,6 @@ SESSION_B64 = os.getenv("SESSION_B64", "")
 
 MAX_PRICE_TON = 30.0
 MIN_DISCOUNT = 20
-SCANNING = False
-SCAN_MODE = "both"
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
 
 FRAGMENT_BASE = "https://fragment.com"
@@ -45,21 +43,34 @@ async def init_db():
         await db.execute(
             "CREATE TABLE IF NOT EXISTS owners ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "user_id INTEGER, username TEXT, first_name TEXT, "
-            "has_gifts INTEGER DEFAULT 0, "
-            "gifts_count INTEGER DEFAULT 0, "
-            "is_ru INTEGER DEFAULT 0, "
-            "source TEXT, "
-            "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            "user_id INTEGER, username TEXT UNIQUE, first_name TEXT, "
+            "has_gifts INTEGER DEFAULT 0, gifts_count INTEGER DEFAULT 0, "
+            "is_ru INTEGER DEFAULT 0, shown INTEGER DEFAULT 0, "
+            "source TEXT, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_owners_username "
-            "ON owners (username)"
-        )
+        for ddl in (
+            "ALTER TABLE owners ADD COLUMN has_gifts INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN gifts_count INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN is_ru INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN shown INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN source TEXT",
+        ):
+            try:
+                await db.execute(ddl)
+            except Exception:
+                pass
         await db.commit()
 
 
-async def save_owner(username, user_id=None, first_name="", has_gifts=0, gifts_count=0, is_ru=0, source="parser"):
+async def save_owner(
+    username,
+    user_id=None,
+    first_name="",
+    has_gifts=0,
+    gifts_count=0,
+    is_ru=0,
+    source="parser",
+):
     username = (username or "").strip().lstrip("@")
     if not username:
         return False
@@ -73,7 +84,8 @@ async def save_owner(username, user_id=None, first_name="", has_gifts=0, gifts_c
                 await db.execute(
                     "UPDATE owners SET user_id=COALESCE(?, user_id), "
                     "first_name=CASE WHEN ?<>'' THEN ? ELSE first_name END, "
-                    "has_gifts=?, gifts_count=?, is_ru=?, source=? WHERE id=?",
+                    "has_gifts=MAX(has_gifts, ?), gifts_count=MAX(gifts_count, ?), "
+                    "is_ru=MAX(is_ru, ?), source=? WHERE id=?",
                     (
                         user_id,
                         first_name,
@@ -138,6 +150,23 @@ def _is_ru_text(text: str) -> bool:
     return cyr >= 2 and cyr >= lat
 
 
+def _has_gifts_in_tme_html(html: str) -> int:
+    """Ищет признаки подарков/коллекций в публичном t.me профиле."""
+    low = html.lower()
+    markers = (
+        "tgme_gift",
+        "gift",
+        "collectible",
+        "saved_gifts",
+        "star",
+        "nft",
+    )
+    cnt = 0
+    for m in markers:
+        cnt += low.count(m)
+    return cnt
+
+
 class ScannerUserbot:
     def __init__(self, bot_app):
         self.bot_app = bot_app
@@ -165,49 +194,56 @@ class ScannerUserbot:
         last_name = entity.last_name or ""
         about = ""
         lang = getattr(entity, "lang_code", "") or ""
-        has_gifts = 0
         gifts_count = 0
         try:
             full = await self.client(GetFullUserRequest(entity.id))
             about = full.full_user.about or ""
-            # В новых версиях Telethon подарки могут лежать в full_user
             for attr in ("saved_gifts", "gifts_count", "gifts"):
                 val = getattr(full.full_user, attr, None)
                 if val:
                     if isinstance(val, (list, tuple)):
-                        gifts_count = len(val)
-                        has_gifts = 1 if gifts_count else 0
+                        gifts_count = max(gifts_count, len(val))
                     elif isinstance(val, int):
-                        gifts_count = val
-                        has_gifts = 1 if val else 0
+                        gifts_count = max(gifts_count, val)
         except FloodWaitError as e:
             await asyncio.sleep(e.seconds)
         except Exception:
             pass
+
+        # Проверка публичного профиля t.me
+        try:
+            html = await asyncio.to_thread(
+                _http_get, f"https://t.me/{entity.username or username}"
+            )
+            c = _has_gifts_in_tme_html(html)
+            if c >= 2:
+                gifts_count = max(gifts_count, c)
+        except Exception:
+            pass
+
         is_ru = 1 if (
             _is_ru_text(first_name)
             or _is_ru_text(last_name)
             or _is_ru_text(about)
             or lang.lower().startswith("ru")
         ) else 0
+
         return {
             "id": entity.id,
             "username": entity.username or username,
             "first_name": first_name,
-            "last_name": last_name,
-            "about": about,
-            "lang": lang,
-            "has_gifts": has_gifts,
+            "has_gifts": 1 if gifts_count > 0 else 0,
             "gifts_count": gifts_count,
             "is_ru": is_ru,
         }
 
     async def collect_candidates(self):
-        """Собирает кандидатов с Fragment Gifts."""
         candidates = set()
         for url in (
             f"{FRAGMENT_BASE}/gifts?filter=listed",
             f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
+            f"{FRAGMENT_BASE}/usernames?sort=price_asc&filter=listed",
+            f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
         ):
             try:
                 html = await asyncio.to_thread(_http_get, url)
@@ -219,16 +255,25 @@ class ScannerUserbot:
         return candidates
 
     async def parse_and_verify(self, limit: int = 10):
-        """Ищет реальные юзы с подарками. Возвращает список подтверждённых."""
-        verified = []
+        """Возвращает до limit НОВЫХ (не shown) юзов с подарками."""
+        result = []
         candidates = await self.collect_candidates()
         log.info("Кандидатов с Fragment: %d", len(candidates))
-        for uname in list(candidates)[:200]:
-            if len(verified) >= limit:
+
+        # исключаем тех, кого уже показывали
+        async with aiosqlite.connect(DB_PATH) as db:
+            row = await db.execute("SELECT username FROM owners WHERE shown=1")
+            shown = {r[0] for r in await row.fetchall()}
+
+        fresh = [u for u in candidates if u not in shown]
+        log.info("Новых кандидатов: %d", len(fresh))
+
+        for uname in fresh:
+            if len(result) >= limit:
                 break
             info = await self.get_user_info(uname)
             if not info:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.4)
                 continue
             if info["has_gifts"]:
                 await save_owner(
@@ -240,9 +285,16 @@ class ScannerUserbot:
                     is_ru=info["is_ru"],
                     source="parser",
                 )
-                verified.append(info)
-            await asyncio.sleep(0.5)
-        return verified
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute(
+                        "UPDATE owners SET shown=1 WHERE username=?",
+                        (info["username"],),
+                    )
+                    await db.commit()
+                result.append(info)
+            await asyncio.sleep(0.4)
+
+        return result
 
 
 def authorized(update):
@@ -254,8 +306,9 @@ async def cmd_start(update, context):
         return
     await update.message.reply_text(
         "ROCKET NFT PARSER\n\n"
-        "/parser — найти 10 юзов с подарками/NFT\n"
+        "/parser — 10 новых юзов с подарками/NFT\n"
         "/owners — показать сохранённых (10 шт.)\n"
+        "/reset — сбросить «показанные»\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/status — состояние"
     )
@@ -268,18 +321,19 @@ async def cmd_parser(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    await update.message.reply_text("Ищу юзов с подарками/NFT...")
+    await update.message.reply_text("Ищу 10 новых юзов с подарками/NFT...")
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
-            "Не нашёл подтверждённых юзов с подарками. Попробуй ещё раз позже."
+            "Новых подтверждённых юзов не осталось. "
+            "Попробуй /reset или позже."
         )
         return
-    lines = ["Найдены юзы с подарками/NFT:"]
-    for u in res:
+    lines = [f"Найдено новых: {len(res)}"]
+    for i, u in enumerate(res, 1):
         mark = " 🇷🇺" if u.get("is_ru") else ""
         lines.append(
-            f"• @{u['username']} — подарков: {u.get('gifts_count', 0)}{mark}"
+            f"{i}. @{u['username']} — подарков: {u.get('gifts_count', 0)}{mark}"
         )
     lines.append("\nНаписать: /pm @username текст")
     await update.message.reply_text("\n".join(lines))
@@ -310,6 +364,15 @@ async def cmd_owners(update, context):
         lines.append(f"• @{uname} — подарков: {cnt}{mark}")
     lines.append(f"\nСледующие: /owners {offset + 10}")
     await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_reset(update, context):
+    if not authorized(update):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE owners SET shown=0")
+        await db.commit()
+    await update.message.reply_text("Сброшено. /parser снова выдаст тех же.")
 
 
 async def cmd_pm(update, context):
@@ -345,7 +408,11 @@ async def cmd_status(update, context):
     async with aiosqlite.connect(DB_PATH) as db:
         row = await db.execute("SELECT COUNT(*) FROM owners WHERE has_gifts=1")
         cnt = (await row.fetchone())[0]
-    await update.message.reply_text(f"Юзов с подарками в базе: {cnt}")
+        row2 = await db.execute("SELECT COUNT(*) FROM owners WHERE shown=1")
+        shown = (await row2.fetchone())[0]
+    await update.message.reply_text(
+        f"Юзов с подарками: {cnt}\nПоказано уже: {shown}"
+    )
 
 
 async def main():
@@ -363,6 +430,7 @@ async def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("parser", cmd_parser))
     app.add_handler(CommandHandler("owners", cmd_owners))
+    app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("pm", cmd_pm))
     app.add_handler(CommandHandler("status", cmd_status))
     await app.initialize()
