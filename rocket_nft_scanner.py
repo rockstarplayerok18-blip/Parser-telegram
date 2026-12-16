@@ -26,11 +26,12 @@ TONAPI_KEY = os.getenv("TONAPI_KEY", "")
 MAX_PRICE_TON = 30.0
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
 TONAPI = "https://tonapi.io/v2"
-FRAGMENT_BASE = "https://fragment.com"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
 )
+
+GIFT_KEYWORDS = ("gift", "telegram", "star", "present", "collectible", "nft")
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
@@ -45,7 +46,9 @@ async def init_db():
             "CREATE TABLE IF NOT EXISTS owners ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "user_id INTEGER, username TEXT UNIQUE, first_name TEXT, "
-            "price_ton REAL DEFAULT 0, "
+            "nft_name TEXT, price_ton REAL DEFAULT 0, "
+            "model TEXT, symbol TEXT, background TEXT, "
+            "link TEXT, "
             "is_ru INTEGER DEFAULT 0, shown INTEGER DEFAULT 0, "
             "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
@@ -54,14 +57,15 @@ async def init_db():
             "address TEXT PRIMARY KEY, username TEXT, "
             "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
-        await db.execute(
-            "CREATE TABLE IF NOT EXISTS seen_collections ("
-            "address TEXT PRIMARY KEY, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
-        )
         for ddl in (
             "ALTER TABLE owners ADD COLUMN is_ru INTEGER DEFAULT 0",
             "ALTER TABLE owners ADD COLUMN shown INTEGER DEFAULT 0",
             "ALTER TABLE owners ADD COLUMN price_ton REAL DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN nft_name TEXT",
+            "ALTER TABLE owners ADD COLUMN model TEXT",
+            "ALTER TABLE owners ADD COLUMN symbol TEXT",
+            "ALTER TABLE owners ADD COLUMN background TEXT",
+            "ALTER TABLE owners ADD COLUMN link TEXT",
         ):
             try:
                 await db.execute(ddl)
@@ -70,7 +74,18 @@ async def init_db():
         await db.commit()
 
 
-async def save_owner(username, user_id=None, first_name="", price=0, is_ru=0):
+async def save_owner(
+    username,
+    user_id=None,
+    first_name="",
+    price=0,
+    is_ru=0,
+    nft_name="",
+    model="",
+    symbol="",
+    background="",
+    link="",
+):
     username = (username or "").strip().lstrip("@")
     if not username:
         return False
@@ -85,6 +100,11 @@ async def save_owner(username, user_id=None, first_name="", price=0, is_ru=0):
                     "UPDATE owners SET user_id=COALESCE(?, user_id), "
                     "first_name=CASE WHEN ?<>'' THEN ? ELSE first_name END, "
                     "price_ton=CASE WHEN ?>0 THEN ? ELSE price_ton END, "
+                    "nft_name=CASE WHEN ?<>'' THEN ? ELSE nft_name END, "
+                    "model=CASE WHEN ?<>'' THEN ? ELSE model END, "
+                    "symbol=CASE WHEN ?<>'' THEN ? ELSE symbol END, "
+                    "background=CASE WHEN ?<>'' THEN ? ELSE background END, "
+                    "link=CASE WHEN ?<>'' THEN ? ELSE link END, "
                     "is_ru=MAX(is_ru, ?) WHERE id=?",
                     (
                         user_id,
@@ -92,15 +112,37 @@ async def save_owner(username, user_id=None, first_name="", price=0, is_ru=0):
                         first_name,
                         price,
                         price,
+                        nft_name,
+                        nft_name,
+                        model,
+                        model,
+                        symbol,
+                        symbol,
+                        background,
+                        background,
+                        link,
+                        link,
                         is_ru,
                         ex[0],
                     ),
                 )
             else:
                 await db.execute(
-                    "INSERT INTO owners (user_id, username, first_name, "
-                    "price_ton, is_ru) VALUES (?,?,?,?,?)",
-                    (user_id or 0, username, first_name, price, is_ru),
+                    "INSERT INTO owners (user_id, username, first_name, nft_name, "
+                    "price_ton, model, symbol, background, link, is_ru) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        user_id or 0,
+                        username,
+                        first_name,
+                        nft_name,
+                        price,
+                        model,
+                        symbol,
+                        background,
+                        link,
+                        is_ru,
+                    ),
                 )
             await db.commit()
             return True
@@ -167,17 +209,7 @@ def _is_ru_text(text: str) -> bool:
     return cyr >= 2 and cyr >= lat
 
 
-def _extract_username_from_html(html: str):
-    for m in re.finditer(r"@([A-Za-z][A-Za-z0-9_]{3,31})", html):
-        return m.group(1)
-    for m in re.finditer(r"t\.me/([A-Za-z][A-Za-z0-9_]{3,31})", html):
-        u = m.group(1)
-        if u.lower() not in ("nft", "fragment", "telegram"):
-            return u
-    return None
-
-
-async def fetch_all_collections():
+async def fetch_gift_collections():
     cols = []
     try:
         data = await asyncio.to_thread(
@@ -196,14 +228,20 @@ async def fetch_all_collections():
     else:
         arr = []
     for c in arr:
-        if isinstance(c, dict):
-            addr = c.get("address")
-            if addr:
-                cols.append(addr)
+        if not isinstance(c, dict):
+            continue
+        addr = c.get("address")
+        meta = c.get("metadata") or {}
+        name = (meta.get("name") or c.get("name") or "").lower()
+        if not addr:
+            continue
+        if any(k in name for k in GIFT_KEYWORDS):
+            cols.append((addr, name))
+    log.info("Gift collections: %d", len(cols))
     return cols
 
 
-async def fetch_collection_items(col_addr, limit: int = 100):
+async def fetch_collection_items(col_addr, limit: int = 30):
     try:
         data = await asyncio.to_thread(
             _http_get_json,
@@ -266,18 +304,6 @@ class ScannerUserbot:
         except Exception:
             pass
 
-        try:
-            q = urllib.parse.quote(address)
-            html = await asyncio.to_thread(
-                _http_get, f"{FRAGMENT_BASE}/search?query={q}"
-            )
-            u = _extract_username_from_html(html)
-            if u:
-                await save_resolved(address, u)
-                return u
-        except Exception:
-            pass
-
         await save_resolved(address, "")
         return None
 
@@ -319,29 +345,44 @@ class ScannerUserbot:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
             shown = {r[0] for r in await row.fetchall()}
 
-        cols = await fetch_all_collections()
-        log.info("Collections: %d", len(cols))
+        cols = await fetch_gift_collections()
+        if not cols:
+            # Если по фильтру пусто — берём все коллекции (до 30)
+            try:
+                data = await asyncio.to_thread(
+                    _http_get_json,
+                    f"{TONAPI}/nfts/collections?limit=50",
+                    _tonapi_headers(),
+                    20,
+                )
+                if isinstance(data, dict):
+                    arr = data.get("nft_collections") or data.get("collections") or []
+                elif isinstance(data, list):
+                    arr = data
+                else:
+                    arr = []
+                for c in arr:
+                    if isinstance(c, dict) and c.get("address"):
+                        cols.append((c["address"], c.get("name") or ""))
+            except Exception:
+                pass
+            log.info("Fallback collections: %d", len(cols))
 
-        for col in cols:
+        for col_addr, col_name in cols:
             if len(result) >= limit:
                 break
-            items = await fetch_collection_items(col, limit=100)
-            if items:
-                log.info("Collection %s -> %d items", col, len(items))
+            items = await fetch_collection_items(col_addr, limit=30)
+            if not items:
+                continue
+            log.info("Collection %s (%s) -> %d items", col_addr, col_name, len(items))
             for it in items:
                 if len(result) >= limit:
                     break
                 if not isinstance(it, dict):
                     continue
-
                 owner_obj = it.get("owner") or {}
-                if isinstance(owner_obj, dict):
-                    addr = owner_obj.get("address")
-                    name = owner_obj.get("name")
-                else:
-                    addr = it.get("owner_address")
-                    name = it.get("owner_name")
-
+                addr = owner_obj.get("address") if isinstance(owner_obj, dict) else None
+                name = owner_obj.get("name") if isinstance(owner_obj, dict) else None
                 if not addr and not name:
                     continue
 
@@ -355,8 +396,21 @@ class ScannerUserbot:
 
                 info = await self.get_user_info(uname)
                 if not info:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.3)
                     continue
+
+                meta = it.get("metadata") or {}
+                nft_name = (
+                    meta.get("name")
+                    or it.get("name")
+                    or it.get("address", "")[:10]
+                )
+                model = meta.get("model") or ""
+                symbol = meta.get("symbol") or ""
+                background = meta.get("background") or ""
+                link = meta.get("external_url") or ""
+                if not link and it.get("address"):
+                    link = f"https://tonviewer.com/{it['address']}"
 
                 price_ton = 0.0
                 sale = it.get("sale") or {}
@@ -376,6 +430,11 @@ class ScannerUserbot:
                     first_name=info["first_name"],
                     price=price_ton,
                     is_ru=info["is_ru"],
+                    nft_name=nft_name,
+                    model=model,
+                    symbol=symbol,
+                    background=background,
+                    link=link,
                 )
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute(
@@ -388,10 +447,15 @@ class ScannerUserbot:
                         "username": info["username"],
                         "price": price_ton,
                         "is_ru": info["is_ru"],
+                        "nft_name": nft_name,
+                        "model": model,
+                        "symbol": symbol,
+                        "background": background,
+                        "link": link,
                     }
                 )
-                await asyncio.sleep(0.4)
-            await asyncio.sleep(1.2)
+                await asyncio.sleep(0.3)
+            await asyncio.sleep(1.0)
 
         log.info("Found users: %d", len(result))
         return result
@@ -405,13 +469,32 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER (TonAPI финал)\n\n"
+        "ROCKET NFT PARSER (Telegram Gifts)\n\n"
         "/parser — 10 новых юзов с NFT\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/status — состояние"
     )
+
+
+def _format_user_line(i, u):
+    mark = " 🇷🇺" if u.get("is_ru") else ""
+    lines = []
+    title = u.get("nft_name") or "NFT"
+    lines.append(f"{i}. {title}")
+    lines.append(f"👤 Владелец: @{u['username']}{mark}")
+    if u.get("price"):
+        lines.append(f"💰 {u['price']:.2f} TON")
+    if u.get("model"):
+        lines.append(f"🧸 Модель: {u['model']}")
+    if u.get("symbol"):
+        lines.append(f"🌸 Символ: {u['symbol']}")
+    if u.get("background"):
+        lines.append(f"🎨 Фон: {u['background']}")
+    if u.get("link"):
+        lines.append(f"🔗 {u['link']}")
+    return "\n".join(lines)
 
 
 async def cmd_parser(update, context):
@@ -421,20 +504,22 @@ async def cmd_parser(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    await update.message.reply_text("Ищу 10 новых юзов с NFT через TonAPI...")
+    await update.message.reply_text("Ищу 10 новых юзов с NFT...")
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
             "Не удалось найти новых. Попробуй /reset или позже."
         )
         return
-    lines = [f"Найдено новых: {len(res)}"]
+    parts = [f"Найдено новых: {len(res)}\n"]
     for i, u in enumerate(res, 1):
-        mark = " 🇷🇺" if u.get("is_ru") else ""
-        price = f" — {u['price']:.1f} TON" if u.get("price") else ""
-        lines.append(f"{i}. @{u['username']}{price}{mark}")
-    lines.append("\nНаписать: /pm @username текст")
-    await update.message.reply_text("\n".join(lines))
+        parts.append(_format_user_line(i, u))
+        parts.append("")
+    parts.append("Написать: /pm @username текст")
+    text = "\n".join(parts)
+    if len(text) > 3900:
+        text = text[:3900] + "\n..."
+    await update.message.reply_text(text)
 
 
 async def cmd_owners(update, context):
@@ -448,21 +533,34 @@ async def cmd_owners(update, context):
             offset = 0
     async with aiosqlite.connect(DB_PATH) as db:
         row = await db.execute(
-            "SELECT username, price_ton, is_ru FROM owners "
-            "ORDER BY id DESC LIMIT 10 OFFSET ?",
+            "SELECT username, nft_name, price_ton, model, symbol, background, "
+            "link, is_ru FROM owners ORDER BY id DESC LIMIT 10 OFFSET ?",
             (offset,),
         )
         rows = await row.fetchall()
     if not rows:
         await update.message.reply_text("Пока никого.")
         return
-    lines = [f"Юзы {offset + 1}–{offset + len(rows)}:"]
-    for uname, price, is_ru in rows:
-        mark = " 🇷🇺" if is_ru else ""
-        price_s = f" — {price:.1f} TON" if price else ""
-        lines.append(f"• @{uname}{price_s}{mark}")
-    lines.append(f"\nСледующие: /owners {offset + 10}")
-    await update.message.reply_text("\n".join(lines))
+    parts = [f"Юзы {offset + 1}–{offset + len(rows)}:\n"]
+    for idx, r in enumerate(rows, start=offset + 1):
+        uname, nft_name, price, model, symbol, bg, link, is_ru = r
+        u = {
+            "username": uname,
+            "nft_name": nft_name,
+            "price": price,
+            "model": model,
+            "symbol": symbol,
+            "background": bg,
+            "link": link,
+            "is_ru": is_ru,
+        }
+        parts.append(_format_user_line(idx, u))
+        parts.append("")
+    parts.append(f"Следующие: /owners {offset + 10}")
+    text = "\n".join(parts)
+    if len(text) > 3900:
+        text = text[:3900] + "\n..."
+    await update.message.reply_text(text)
 
 
 async def cmd_reset(update, context):
@@ -535,7 +633,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER (TonAPI финал) запущен")
+    log.info("ROCKET NFT PARSER (Telegram Gifts) запущен")
     try:
         await asyncio.Event().wait()
     finally:
