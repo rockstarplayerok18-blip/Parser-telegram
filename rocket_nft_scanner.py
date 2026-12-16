@@ -34,6 +34,7 @@ FRAGMENT_SOURCES = [
     f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
 ]
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
+OWNERS_PER_PAGE = 10
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -117,7 +118,6 @@ def _http_get(url: str, timeout: int = 20) -> str:
 
 
 def _extract_usernames_from_html(html: str):
-    """Ищет @username Telegram и ссылки t.me/username в HTML Fragment."""
     users = set()
     for m in re.finditer(r"@([A-Za-z][A-Za-z0-9_]{3,31})", html):
         users.add(m.group(1))
@@ -139,7 +139,6 @@ def _extract_prices(html: str):
 
 
 async def scan_fragment_once():
-    """Быстрый проход: страницы Fragment + юзы из HTML."""
     total = 0
     for url in FRAGMENT_SOURCES:
         try:
@@ -157,7 +156,6 @@ async def scan_fragment_once():
             len(usernames),
         )
 
-        # Если страница дала юзы — сохраняем с минимальной ценой из найденных
         min_price = min(prices) if prices else 0.0
         if min_price and min_price > MAX_PRICE_TON:
             await asyncio.sleep(1.0)
@@ -295,6 +293,7 @@ async def cmd_start(update, context):
         "/status — состояние\n"
         "/discount N — порог скидки\n"
         "/owners — владельцы (юзы)\n"
+        "/owners N — пропустить N юзов\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/scanuser <@username|id> — просканировать профиль\n"
         "/fragment — разовый проход"
@@ -377,21 +376,29 @@ async def cmd_discount(update, context):
 async def cmd_owners(update, context):
     if not authorized(update):
         return
+    offset = 0
+    if context.args:
+        try:
+            offset = max(0, int(context.args[0]))
+        except ValueError:
+            offset = 0
     async with aiosqlite.connect(DB_PATH) as db:
         row = await db.execute(
             "SELECT username, nft_name, price_ton, nft_link "
-            "FROM owners ORDER BY price_ton ASC LIMIT 50"
+            "FROM owners ORDER BY price_ton ASC LIMIT ? OFFSET ?",
+            (OWNERS_PER_PAGE, offset),
         )
         rows = await row.fetchall()
     if not rows:
         await update.message.reply_text("Владельцев пока нет.")
         return
-    lines = ["Найденные юзы (Fragment):"]
+    lines = [f"Юзы {offset + 1}–{offset + len(rows)}:"]
     for uname, nft, price, link in rows:
         who = f"@{uname}" if uname else "?"
         lines.append(
             f"• {who} — {nft} — {price} TON\n  {link}\n  /pm {who} <текст>"
         )
+    lines.append(f"\nСледующие: /owners {offset + OWNERS_PER_PAGE}")
     await update.message.reply_text("\n".join(lines))
 
 
