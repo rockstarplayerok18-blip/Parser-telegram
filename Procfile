@@ -1,1 +1,1 @@
-worker: python main.py
+worker: python rocket_nft_scanner.py
