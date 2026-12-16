@@ -174,13 +174,13 @@ def _extract_username_from_html(html: str):
 
 
 async def fetch_tonapi_nft_items(limit: int = 100):
-    """Ищем коллекции Telegram Gifts и берём их NFT-предметы через TonAPI."""
+    """Берём все коллекции (до 50) и их NFT-предметы через TonAPI."""
     items = []
 
     try:
         data = await asyncio.to_thread(
             _http_get_json,
-            f"{TONAPI}/nfts/collections?limit=100",
+            f"{TONAPI}/nfts/collections?limit=50",
             _tonapi_headers(),
             15,
         )
@@ -195,18 +195,17 @@ async def fetch_tonapi_nft_items(limit: int = 100):
     else:
         arr = []
 
-    gift_cols = []
+    log.info("Collections received: %d", len(arr))
+
+    col_addrs = []
     for c in arr:
         if not isinstance(c, dict):
             continue
-        name = (c.get("name") or "").lower()
-        if "gift" in name or "telegram" in name:
-            addr = c.get("address")
-            if addr:
-                gift_cols.append(addr)
-    log.info("Gift collections: %d", len(gift_cols))
+        addr = c.get("address")
+        if addr:
+            col_addrs.append(addr)
 
-    for col in gift_cols[:10]:
+    for col in col_addrs[:50]:
         try:
             data = await asyncio.to_thread(
                 _http_get_json,
@@ -224,7 +223,8 @@ async def fetch_tonapi_nft_items(limit: int = 100):
         else:
             arr2 = []
         log.info("Collection %s -> %d items", col, len(arr2))
-        items.extend(arr2)
+        if arr2:
+            items.extend(arr2)
         await asyncio.sleep(1.2)
         if len(items) >= limit:
             break
@@ -256,7 +256,6 @@ class ScannerUserbot:
         if cached is not None:
             return cached or None
 
-        # TonAPI account metadata
         try:
             data = await asyncio.to_thread(
                 _http_get_json,
@@ -279,7 +278,6 @@ class ScannerUserbot:
         except Exception:
             pass
 
-        # Fragment search
         try:
             q = urllib.parse.quote(address)
             html = await asyncio.to_thread(
