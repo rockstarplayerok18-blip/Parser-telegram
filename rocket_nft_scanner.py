@@ -1,6 +1,9 @@
 import os
+import re
+import json
 import asyncio
 import logging
+import urllib.request
 from typing import Optional
 
 import aiosqlite
@@ -19,10 +22,20 @@ API_HASH = os.getenv("API_HASH", "")
 SESSION_B64 = os.getenv("SESSION_B64", "")
 
 MAX_PRICE_TON = 30.0
+MIN_DISCOUNT = 20
 SCANNING = False
 SCAN_MODE = "both"
-MIN_DISCOUNT = 20
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
+
+# Fragment endpoints (публичные, без ключей)
+FRAGMENT_BASE = "https://fragment.com"
+FRAGMENT_SOURCES = [
+    f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
+    f"{FRAGMENT_BASE}/usernames?sort=price_asc&filter=listed",
+    f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
+]
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))  # сек между обходами
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
@@ -40,9 +53,11 @@ async def init_db():
         )
         await db.execute(
             "CREATE TABLE IF NOT EXISTS owners ("
-            "user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, "
+            "user_id INTEGER, username TEXT, first_name TEXT, "
             "nft_name TEXT, price_ton REAL, nft_link TEXT, "
-            "contacted INTEGER DEFAULT 0, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            "contacted INTEGER DEFAULT 0, "
+            "ts DATETIME DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (nft_link, username))"
         )
         await db.commit()
 
@@ -67,24 +82,143 @@ async def save_nft(nft):
             return False
 
 
-async def save_owner(user, nft_name, price, link):
+async def save_owner(username, nft_name, price, link, user_id=None):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT INTO owners (user_id, username, first_name, nft_name, "
             "price_ton, nft_link) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "nft_name=excluded.nft_name, price_ton=excluded.price_ton, "
-            "nft_link=excluded.nft_link",
+            "ON CONFLICT(nft_link, username) DO UPDATE SET "
+            "price_ton=excluded.price_ton",
             (
-                user.id,
-                user.username or "",
-                (user.first_name or "").replace("\n", " "),
+                user_id or 0,
+                username or "",
+                "",
                 nft_name,
                 price,
                 link,
             ),
         )
         await db.commit()
+
+
+def _http_get(url: str, timeout: int = 25) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def _parse_fragment_page(html: str, market: str):
+    """Парсит публичную страницу Fragment и возвращает список лотов."""
+    items = []
+    # Fragment встраивает JSON в <script> или data-атрибуты.
+    # Ищем блоки вида {"price":..,"owner":..,"name":..}
+    # Универсальный regex по ссылкам на лоты.
+    for m in re.finditer(
+        r'href="(/[^"]+/(?:gift|username|number)/[^"]+)"', html
+    ):
+        path = m.group(1)
+        link = FRAGMENT_BASE + path
+        slug = path.rstrip("/").split("/")[-1]
+
+        # цена рядом (TON)
+        price = None
+        window = html[m.end(): m.end() + 2000]
+        pm = re.search(r'(\d+(?:[.,]\d+)?)\s*TON', window, re.I)
+        if pm:
+            try:
+                price = float(pm.group(1).replace(",", "."))
+            except ValueError:
+                price = None
+        if price is None:
+            pm2 = re.search(r'"price"\s*:\s*"?(\d+(?:\.\d+)?)"?', window)
+            if pm2:
+                price = float(pm2.group(1))
+        if price is None:
+            continue
+
+        # владелец: @username в блоке
+        owner = None
+        om = re.search(r'@([A-Za-z0-9_]{3,32})', window)
+        if om:
+            owner = om.group(1)
+        else:
+            om2 = re.search(r'"owner"\s*:\s*"([^"]+)"', window)
+            if om2:
+                owner = om2.group(1)
+        # user_id если есть
+        uid = None
+        um = re.search(r'"owner_id"\s*:\s*(\d+)', window)
+        if um:
+            uid = int(um.group(1))
+
+        items.append(
+            {
+                "id": slug,
+                "name": slug,
+                "price": price,
+                "currency": "TON",
+                "market": market,
+                "link": link,
+                "owner": owner,
+                "owner_id": uid,
+            }
+        )
+    # дедуп по link
+    seen = set()
+    uniq = []
+    for it in items:
+        if it["link"] in seen:
+            continue
+        seen.add(it["link"])
+        uniq.append(it)
+    return uniq
+
+
+async def scan_fragment_once():
+    """Один проход по Fragment. Возвращает количество найденных юзов."""
+    total = 0
+    for url in FRAGMENT_SOURCES:
+        try:
+            html = await asyncio.to_thread(_http_get, url)
+        except Exception as e:
+            log.warning("Fragment fetch %s: %s", url, e)
+            continue
+        market = "fragment"
+        items = _parse_fragment_page(html, market)
+        log.info("Fragment %s -> %d лотов", url, len(items))
+        for it in items:
+            if it["price"] > MAX_PRICE_TON:
+                continue
+            await save_nft(it)
+            if it["owner"]:
+                await save_owner(
+                    it["owner"],
+                    it["name"],
+                    it["price"],
+                    it["link"],
+                    it["owner_id"],
+                )
+                total += 1
+        await asyncio.sleep(1.5)  # пауза, чтобы не словить 429
+    return total
+
+
+async def fragment_loop():
+    while True:
+        if SCANNING:
+            try:
+                n = await scan_fragment_once()
+                log.info("Fragment: сохранено юзов за проход: %d", n)
+            except Exception as e:
+                log.warning("fragment_loop: %s", e)
+        await asyncio.sleep(SCAN_INTERVAL)
 
 
 class ScannerUserbot:
@@ -101,9 +235,7 @@ class ScannerUserbot:
         self.client = TelegramClient(session, API_ID, API_HASH)
         await self.client.connect()
         if not await self.client.is_user_authorized():
-            raise RuntimeError(
-                "Сессия не авторизована. Сгенерируй StringSession заново."
-            )
+            raise RuntimeError("Сессия не авторизована. Сгенерируй StringSession заново.")
         me = await self.client.get_me()
         log.info("Userbot запущен как %s (id=%s)", me.username, me.id)
 
@@ -139,7 +271,13 @@ class ScannerUserbot:
             if nft["price"] <= MAX_PRICE_TON:
                 found.append(nft)
                 await save_nft(nft)
-                await save_owner(user, nft["name"], nft["price"], nft["link"])
+                await save_owner(
+                    user.username or "",
+                    nft["name"],
+                    nft["price"],
+                    nft["link"],
+                    user.id,
+                )
         if found and chat is not None:
             lines = [
                 f"Пользователь @{user.username or user.id} — {len(found)} дешёвых NFT:"
@@ -151,8 +289,6 @@ class ScannerUserbot:
 
     @staticmethod
     def _extract_nfts(blob):
-        import re
-
         res = []
         for m in re.finditer(r"t\.me/nft/([\w\-]+)", blob):
             slug = m.group(1)
@@ -189,15 +325,16 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT SCANNER (TG MTProto)\n\n"
-        "/scan — вкл. мониторинг\n"
+        "ROCKET NFT SCANNER (Fragment)\n\n"
+        "/scan — вкл. мониторинг Fragment\n"
         "/stop — выкл.\n"
         "/cheap /rare /both — режим\n"
         "/status — состояние\n"
         "/discount N — порог скидки\n"
-        "/owners — список владельцев\n"
+        "/owners — владельцы NFT ≤ 30 TON\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
-        "/scanuser <@username|id> — просканировать профиль"
+        "/scanuser <@username|id> — просканировать профиль\n"
+        "/fragment — разовый проход по Fragment"
     )
 
 
@@ -206,7 +343,9 @@ async def cmd_scan(update, context):
     if not authorized(update):
         return
     SCANNING = True
-    await update.message.reply_text("Мониторинг включён (сканирую TG-профили).")
+    await update.message.reply_text(
+        "Мониторинг включён (Fragment, цены ≤ 30 TON)."
+    )
 
 
 async def cmd_stop(update, context):
@@ -279,18 +418,19 @@ async def cmd_owners(update, context):
         return
     async with aiosqlite.connect(DB_PATH) as db:
         row = await db.execute(
-            "SELECT user_id, username, nft_name, price_ton, nft_link "
-            "FROM owners ORDER BY price_ton ASC LIMIT 50"
+            "SELECT username, nft_name, price_ton, nft_link "
+            "FROM owners WHERE price_ton <= ? ORDER BY price_ton ASC LIMIT 50",
+            (MAX_PRICE_TON,),
         )
         rows = await row.fetchall()
     if not rows:
         await update.message.reply_text("Владельцев пока нет.")
         return
-    lines = ["Владельцы дешёвых NFT (до 30 TON):"]
-    for uid, uname, nft, price, link in rows:
-        who = f"@{uname}" if uname else str(uid)
+    lines = [f"Владельцы NFT ≤ {MAX_PRICE_TON} TON:"]
+    for uname, nft, price, link in rows:
+        who = f"@{uname}" if uname else "?"
         lines.append(
-            f"• {who} — {nft} — {price} TON\n  {link}\n  /pm {uid} <текст>"
+            f"• {who} — {nft} — {price} TON\n  {link}\n  /pm {who} <текст>"
         )
     await update.message.reply_text("\n".join(lines))
 
@@ -356,6 +496,14 @@ async def cmd_scanuser(update, context):
         await update.message.reply_text(f"Найдено: {len(found)}")
 
 
+async def cmd_fragment(update, context):
+    if not authorized(update):
+        return
+    await update.message.reply_text("Запускаю разовый проход по Fragment...")
+    n = await scan_fragment_once()
+    await update.message.reply_text(f"Готово. Юзов сохранено: {n}")
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN не задан")
@@ -379,10 +527,12 @@ async def main():
     app.add_handler(CommandHandler("owners", cmd_owners))
     app.add_handler(CommandHandler("pm", cmd_pm))
     app.add_handler(CommandHandler("scanuser", cmd_scanuser))
+    app.add_handler(CommandHandler("fragment", cmd_fragment))
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT SCANNER (bot+userbot) запущен")
+    asyncio.create_task(fragment_loop())
+    log.info("ROCKET NFT SCANNER (Fragment) запущен")
     try:
         await asyncio.Event().wait()
     finally:
