@@ -183,25 +183,80 @@ def _extract_username_from_html(html: str):
     return None
 
 
-async def fetch_tonapi_nft_items(limit: int = 100):
-    """Берём NFT-предметы через TonAPI (nfts/items)."""
+async def fetch_nft_items(limit: int = 100):
+    """GetGems GraphQL → fallback TonAPI. Возвращает список с owner.address/name."""
     items = []
-    url = f"{TONAPI}/nfts/items?limit={limit}&offset=0"
+
+    # 1. GetGems GraphQL
     try:
-        data = await asyncio.to_thread(_http_get_json, url)
+        query = """
+        query {
+          alphaSearch(limit: 100, cursor: null, query: "") {
+            items {
+              ... on NftItem {
+                id
+                name
+                address
+                sale { price { value } }
+                owner { address name }
+              }
+            }
+          }
+        }
+        """
+        payload = json.dumps({"query": query}).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.getgems.io/graphql",
+            data=payload,
+            method="POST",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Origin": "https://getgems.io",
+                "Referer": "https://getgems.io/",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        arr = (
+            (data.get("data") or {})
+            .get("alphaSearch", {})
+            .get("items", [])
+        )
+        log.info("GetGems items: %d", len(arr))
+        for it in arr:
+            owner = it.get("owner") or {}
+            addr = owner.get("address") if isinstance(owner, dict) else None
+            name = owner.get("name") if isinstance(owner, dict) else None
+            if addr or name:
+                items.append(
+                    {
+                        "owner": {"address": addr, "name": name},
+                        "name": it.get("name"),
+                        "address": it.get("address"),
+                    }
+                )
+        if items:
+            return items
     except Exception as e:
-        log.warning("TonAPI items: %s", e)
-        return items
+        log.warning("GetGems error: %s", e)
 
-    if isinstance(data, dict):
-        arr = data.get("nft_items") or data.get("items") or []
-    elif isinstance(data, list):
-        arr = data
-    else:
-        arr = []
+    # 2. TonAPI fallback
+    try:
+        url = f"{TONAPI}/nfts/items?limit={limit}"
+        data = await asyncio.to_thread(_http_get_json, url)
+        if isinstance(data, dict):
+            arr = data.get("nft_items") or data.get("items") or []
+        elif isinstance(data, list):
+            arr = data
+        else:
+            arr = []
+        log.info("TonAPI items: %d", len(arr))
+        items.extend(arr)
+    except Exception as e:
+        log.warning("TonAPI fallback error: %s", e)
 
-    log.info("TonAPI raw items: %d", len(arr))
-    items.extend(arr)
     return items
 
 
@@ -300,8 +355,8 @@ class ScannerUserbot:
 
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        items = await fetch_tonapi_nft_items(limit=100)
-        log.info("TonAPI items total: %d", len(items))
+        items = await fetch_nft_items(limit=100)
+        log.info("NFT items total: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
@@ -314,21 +369,18 @@ class ScannerUserbot:
                 continue
             owner_obj = it.get("owner") or {}
             addr = owner_obj.get("address") if isinstance(owner_obj, dict) else None
-            if not addr:
+            name = owner_obj.get("name") if isinstance(owner_obj, dict) else None
+            if not addr and not name:
                 addr = it.get("owner_address")
-            if not addr:
+                name = it.get("owner_name")
+            if not addr and not name:
                 continue
 
-            # пробуем сразу взять username из метаданных, если есть
-            uname = (
-                (owner_obj.get("name") if isinstance(owner_obj, dict) else None)
-                or it.get("owner_name")
-            )
-            if isinstance(uname, str) and uname.startswith("@"):
-                uname = uname[1:]
-            else:
+            uname = None
+            if isinstance(name, str) and name:
+                uname = name.lstrip("@")
+            if not uname:
                 uname = await self.resolve_address_to_username(addr)
-
             if not uname or uname in shown:
                 continue
 
@@ -344,7 +396,7 @@ class ScannerUserbot:
                 has_gifts=1,
                 gifts_count=info["gifts_count"],
                 is_ru=info["is_ru"],
-                source="tonapi",
+                source="getgems",
             )
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
@@ -366,7 +418,7 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER (TonAPI)\n\n"
+        "ROCKET NFT PARSER (GetGems + TonAPI)\n\n"
         "/parser — 10 новых юзов с NFT\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
@@ -382,7 +434,7 @@ async def cmd_parser(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    await update.message.reply_text("Ищу 10 новых юзов с NFT через TonAPI...")
+    await update.message.reply_text("Ищу 10 новых юзов с NFT...")
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
@@ -494,7 +546,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER (TonAPI) запущен")
+    log.info("ROCKET NFT PARSER (GetGems + TonAPI) запущен")
     try:
         await asyncio.Event().wait()
     finally:
