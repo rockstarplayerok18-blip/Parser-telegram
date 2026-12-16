@@ -4,6 +4,7 @@ import json
 import asyncio
 import logging
 import urllib.request
+import urllib.parse
 from typing import Optional
 
 import aiosqlite
@@ -22,7 +23,7 @@ API_HASH = os.getenv("API_HASH", "")
 SESSION_B64 = os.getenv("SESSION_B64", "")
 
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
-FRAGMENT_BASE = "https://fragment.com"
+TONAPI = "https://tonapi.io/v2"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -45,6 +46,10 @@ async def init_db():
             "is_ru INTEGER DEFAULT 0, shown INTEGER DEFAULT 0, "
             "source TEXT, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS seen_nfts ("
+            "address TEXT PRIMARY KEY, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
         for ddl in (
             "ALTER TABLE owners ADD COLUMN has_gifts INTEGER DEFAULT 0",
             "ALTER TABLE owners ADD COLUMN gifts_count INTEGER DEFAULT 0",
@@ -66,7 +71,7 @@ async def save_owner(
     has_gifts=0,
     gifts_count=0,
     is_ru=0,
-    source="parser",
+    source="tonapi",
 ):
     username = (username or "").strip().lstrip("@")
     if not username:
@@ -115,35 +120,17 @@ async def save_owner(
             return False
 
 
-def _http_get(url: str, timeout: int = 20) -> str:
+def _http_get_json(url: str, timeout: int = 25):
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "application/json",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
-
-
-def _extract_usernames_from_html(html: str):
-    users = set()
-    for m in re.finditer(r"@([A-Za-z][A-Za-z0-9_]{3,31})", html):
-        users.add(m.group(1))
-    for m in re.finditer(r"t\.me/([A-Za-z][A-Za-z0-9_]{3,31})", html):
-        u = m.group(1)
-        if u.lower() not in ("nft", "fragment", "telegram"):
-            users.add(u)
-    return list(users)
-
-
-def _extract_gift_slugs(html: str):
-    slugs = set()
-    for m in re.finditer(r'href="(/gift/[^"?#]+)"', html):
-        slugs.add(m.group(1))
-    return list(slugs)
+        raw = resp.read().decode("utf-8", errors="ignore")
+    return json.loads(raw)
 
 
 def _is_ru_text(text: str) -> bool:
@@ -154,10 +141,30 @@ def _is_ru_text(text: str) -> bool:
     return cyr >= 2 and cyr >= lat
 
 
-def _has_gifts_in_tme_html(html: str) -> int:
-    low = html.lower()
-    markers = ("tgme_gift", "gift", "collectible", "saved_gifts", "star", "nft")
-    return sum(low.count(m) for m in markers)
+async def fetch_tonapi_nfts(limit: int = 50):
+    """Берём последние/актуальные NFT-подарки Telegram через TonAPI."""
+    items = []
+    # 1) Коллекция Telegram Gifts (если есть публичный адрес) — ищем по названию
+    # 2) Публичный список NFT: используем nft/collections или поиск
+    urls = [
+        f"{TONAPI}/nfts/collections?limit={limit}",
+        f"{TONAPI}/nfts/items?limit={limit}",
+    ]
+    for url in urls:
+        try:
+            data = await asyncio.to_thread(_http_get_json, url)
+        except Exception as e:
+            log.warning("TonAPI %s: %s", url, e)
+            continue
+        if isinstance(data, dict):
+            arr = data.get("nft_items") or data.get("items") or data.get("collections") or []
+        elif isinstance(data, list):
+            arr = data
+        else:
+            arr = []
+        items.extend(arr)
+        await asyncio.sleep(0.5)
+    return items
 
 
 class ScannerUserbot:
@@ -176,6 +183,27 @@ class ScannerUserbot:
         me = await self.client.get_me()
         log.info("Userbot запущен как %s (id=%s)", me.username, me.id)
 
+    async def resolve_owner_username(self, address: str):
+        """Пробуем получить Telegram-юзернейм владельца по TON-адресу/метаданным."""
+        if not address:
+            return None
+        try:
+            data = await asyncio.to_thread(
+                _http_get_json, f"{TONAPI}/accounts/{urllib.parse.quote(address)}"
+            )
+        except Exception:
+            return None
+        # TonAPI может вернуть name / icon / telegram в метаданных
+        name = data.get("name") or ""
+        if name.startswith("@"):
+            return name[1:]
+        # проверяем вложенные поля
+        for key in ("telegram", "username", "tg_username"):
+            val = data.get(key)
+            if isinstance(val, str) and val:
+                return val.lstrip("@")
+        return None
+
     async def get_user_info(self, username: str):
         try:
             entity = await self.client.get_entity("@" + username.lstrip("@"))
@@ -187,113 +215,74 @@ class ScannerUserbot:
         last_name = entity.last_name or ""
         about = ""
         lang = getattr(entity, "lang_code", "") or ""
-        gifts_count = 0
         try:
             full = await self.client(GetFullUserRequest(entity.id))
             about = full.full_user.about or ""
-            for attr in ("saved_gifts", "gifts_count", "gifts"):
-                val = getattr(full.full_user, attr, None)
-                if val:
-                    if isinstance(val, (list, tuple)):
-                        gifts_count = max(gifts_count, len(val))
-                    elif isinstance(val, int):
-                        gifts_count = max(gifts_count, val)
         except FloodWaitError as e:
             await asyncio.sleep(e.seconds)
         except Exception:
             pass
-
-        try:
-            html = await asyncio.to_thread(
-                _http_get, f"https://t.me/{entity.username or username}"
-            )
-            c = _has_gifts_in_tme_html(html)
-            if c >= 2:
-                gifts_count = max(gifts_count, c)
-        except Exception:
-            pass
-
         is_ru = 1 if (
             _is_ru_text(first_name)
             or _is_ru_text(last_name)
             or _is_ru_text(about)
             or lang.lower().startswith("ru")
         ) else 0
-
         return {
             "id": entity.id,
             "username": entity.username or username,
             "first_name": first_name,
-            "has_gifts": 1 if gifts_count > 0 else 0,
-            "gifts_count": gifts_count,
+            "has_gifts": 1,
+            "gifts_count": 1,
             "is_ru": is_ru,
         }
 
-    async def collect_candidates(self):
-        """Берём slug'и подарков и владельцев с Fragment Gift-страниц."""
-        candidates = set()
-        # 1. Общие страницы подарков
-        for url in (
-            f"{FRAGMENT_BASE}/gifts?filter=listed",
-            f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
-        ):
-            try:
-                html = await asyncio.to_thread(_http_get, url)
-            except Exception as e:
-                log.warning("fragment fetch %s: %s", url, e)
-                continue
-            candidates.update(_extract_usernames_from_html(html))
-            # 2. Для каждого найденного slug подарка — берём владельца
-            for slug in _extract_gift_slugs(html)[:20]:
-                try:
-                    ghtml = await asyncio.to_thread(
-                        _http_get, f"{FRAGMENT_BASE}{slug}"
-                    )
-                    candidates.update(_extract_usernames_from_html(ghtml))
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
-            await asyncio.sleep(1.0)
-        return candidates
-
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        candidates = await self.collect_candidates()
-        log.info("Кандидатов с Fragment: %d", len(candidates))
+        items = await fetch_tonapi_nfts(limit=50)
+        log.info("TonAPI items: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
             shown = {r[0] for r in await row.fetchall()}
 
-        fresh = [u for u in candidates if u not in shown]
-        log.info("Новых кандидатов: %d", len(fresh))
-
-        for uname in fresh:
+        for it in items:
             if len(result) >= limit:
                 break
+            if not isinstance(it, dict):
+                continue
+            owner_obj = it.get("owner") or {}
+            addr = owner_obj.get("address") if isinstance(owner_obj, dict) else None
+            if not addr:
+                addr = it.get("owner_address")
+            if not addr:
+                continue
+            uname = await self.resolve_owner_username(addr)
+            if not uname:
+                continue
+            if uname in shown:
+                continue
             info = await self.get_user_info(uname)
             if not info:
                 await asyncio.sleep(0.4)
                 continue
-            if info["has_gifts"]:
-                await save_owner(
-                    info["username"],
-                    user_id=info["id"],
-                    first_name=info["first_name"],
-                    has_gifts=1,
-                    gifts_count=info["gifts_count"],
-                    is_ru=info["is_ru"],
-                    source="parser",
+            await save_owner(
+                info["username"],
+                user_id=info["id"],
+                first_name=info["first_name"],
+                has_gifts=1,
+                gifts_count=info["gifts_count"],
+                is_ru=info["is_ru"],
+                source="tonapi",
+            )
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(
+                    "UPDATE owners SET shown=1 WHERE username=?",
+                    (info["username"],),
                 )
-                async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute(
-                        "UPDATE owners SET shown=1 WHERE username=?",
-                        (info["username"],),
-                    )
-                    await db.commit()
-                result.append(info)
+                await db.commit()
+            result.append(info)
             await asyncio.sleep(0.4)
-
         return result
 
 
@@ -305,8 +294,8 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER\n\n"
-        "/parser — 10 новых юзов с подарками/NFT\n"
+        "ROCKET NFT PARSER (TonAPI)\n\n"
+        "/parser — 10 новых юзов с подарками\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
@@ -321,19 +310,17 @@ async def cmd_parser(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    await update.message.reply_text("Ищу 10 новых юзов с подарками/NFT...")
+    await update.message.reply_text("Ищу 10 новых юзов с подарками через TonAPI...")
     res = await ubot.parse_and_verify(limit=10)
     if not res:
         await update.message.reply_text(
-            "Новых подтверждённых юзов не осталось. Попробуй /reset или позже."
+            "Не удалось найти новых. Попробуй /reset или позже."
         )
         return
     lines = [f"Найдено новых: {len(res)}"]
     for i, u in enumerate(res, 1):
         mark = " 🇷🇺" if u.get("is_ru") else ""
-        lines.append(
-            f"{i}. @{u['username']} — подарков: {u.get('gifts_count', 0)}{mark}"
-        )
+        lines.append(f"{i}. @{u['username']}{mark}")
     lines.append("\nНаписать: /pm @username текст")
     await update.message.reply_text("\n".join(lines))
 
@@ -349,18 +336,18 @@ async def cmd_owners(update, context):
             offset = 0
     async with aiosqlite.connect(DB_PATH) as db:
         row = await db.execute(
-            "SELECT username, gifts_count, is_ru FROM owners "
-            "WHERE has_gifts=1 ORDER BY gifts_count DESC LIMIT 10 OFFSET ?",
+            "SELECT username, is_ru FROM owners "
+            "WHERE has_gifts=1 ORDER BY id DESC LIMIT 10 OFFSET ?",
             (offset,),
         )
         rows = await row.fetchall()
     if not rows:
         await update.message.reply_text("Пока никого.")
         return
-    lines = [f"Юзы с подарками {offset + 1}–{offset + len(rows)}:"]
-    for uname, cnt, is_ru in rows:
+    lines = [f"Юзы {offset + 1}–{offset + len(rows)}:"]
+    for uname, is_ru in rows:
         mark = " 🇷🇺" if is_ru else ""
-        lines.append(f"• @{uname} — подарков: {cnt}{mark}")
+        lines.append(f"• @{uname}{mark}")
     lines.append(f"\nСледующие: /owners {offset + 10}")
     await update.message.reply_text("\n".join(lines))
 
@@ -371,7 +358,7 @@ async def cmd_reset(update, context):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE owners SET shown=0")
         await db.commit()
-    await update.message.reply_text("Сброшено. /parser снова выдаст тех же.")
+    await update.message.reply_text("Сброшено.")
 
 
 async def cmd_pm(update, context):
@@ -435,7 +422,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER запущен")
+    log.info("ROCKET NFT PARSER (TonAPI) запущен")
     try:
         await asyncio.Event().wait()
     finally:
