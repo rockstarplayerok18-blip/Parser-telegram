@@ -13,7 +13,6 @@ from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import User
 from telethon.errors import FloodWaitError
 
-# ---------- КОНФИГ ----------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 API_ID = int(os.getenv("API_ID", "0"))
@@ -27,79 +26,40 @@ SCAN_MODE = "both"
 MIN_DISCOUNT = 20
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
+logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
 
 
-# ---------- БАЗА ----------
 async def init_db():
     db_dir = os.path.dirname(DB_PATH)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS found_nfts (
-            nft_id TEXT PRIMARY KEY,
-            name TEXT,
-            price REAL,
-            currency TEXT,
-            market TEXT,
-            link TEXT
-        )""")
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS owners (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            first_name TEXT,
-            nft_name TEXT,
-            price_ton REAL,
-            nft_link TEXT,
-            contacted INTEGER DEFAULT 0,
-            ts DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""")
+        await db.execute("CREATE TABLE IF NOT EXISTS found_nfts (nft_id TEXT PRIMARY KEY, name TEXT, price REAL, currency TEXT, market TEXT, link TEXT)")
+        await db.execute("CREATE TABLE IF NOT EXISTS owners (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, nft_name TEXT, price_ton REAL, nft_link TEXT, contacted INTEGER DEFAULT 0, ts DATETIME DEFAULT CURRENT_TIMESTAMP)")
         await db.commit()
 
 
-async def save_nft(nft: dict) -> bool:
+async def save_nft(nft):
     async with aiosqlite.connect(DB_PATH) as db:
         try:
-            await db.execute(
-                "INSERT INTO found_nfts VALUES (?,?,?,?,?,?)",
-                (nft["id"], nft["name"], nft["price"],
-                 nft["currency"], nft["market"], nft["link"]),
-            )
+            await db.execute("INSERT INTO found_nfts VALUES (?,?,?,?,?,?)", (nft["id"], nft["name"], nft["price"], nft["currency"], nft["market"], nft["link"]))
             await db.commit()
             return True
         except aiosqlite.IntegrityError:
             return False
 
 
-async def save_owner(user: User, nft_name: str, price: float, link: str):
+async def save_owner(user, nft_name, price, link):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            INSERT INTO owners (user_id, username, first_name, nft_name, price_ton, nft_link)
-            VALUES (?,?,?,?,?,?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                nft_name=excluded.nft_name,
-                price_ton=excluded.price_ton,
-                nft_link=excluded.nft_link
-        """, (
-            user.id,
-            user.username or "",
-            (user.first_name or "").replace("\n", " "),
-            nft_name, price, link,
-        ))
+        await db.execute("INSERT INTO owners (user_id, username, first_name, nft_name, price_ton, nft_link) VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET nft_name=excluded.nft_name, price_ton=excluded.price_ton, nft_link=excluded.nft_link", (user.id, user.username or "", (user.first_name or "").replace("\n", " "), nft_name, price, link))
         await db.commit()
 
 
-# ---------- USERBOT ----------
 class ScannerUserbot:
-    def __init__(self, bot_app: Application):
+    def __init__(self, bot_app):
         self.bot_app = bot_app
-        self.client: Optional[TelegramClient] = None
+        self.client = None
 
     async def start(self):
         if SESSION_B64:
@@ -109,7 +69,6 @@ class ScannerUserbot:
             session_path = tmp.name
         else:
             session_path = SESSION
-
         self.client = TelegramClient(session_path, API_ID, API_HASH)
         await self.client.start()
         me = await self.client.get_me()
@@ -129,7 +88,7 @@ class ScannerUserbot:
                 except Exception as e:
                     log.warning("scan_msg error: %s", e)
 
-    async def scan_user(self, user: User, chat=None) -> list:
+    async def scan_user(self, user, chat=None):
         found = []
         try:
             full = await self.client(GetFullUserRequest(user.id))
@@ -141,41 +100,30 @@ class ScannerUserbot:
         except Exception as e:
             log.debug("full user error %s: %s", user.id, e)
             about = ""
-
         blob = f"{user.username or ''} {user.first_name or ''} {about}".lower()
         nfts = self._extract_nfts(blob)
-
         for nft in nfts:
             if nft["price"] <= MAX_PRICE_TON:
                 found.append(nft)
                 await save_nft(nft)
                 await save_owner(user, nft["name"], nft["price"], nft["link"])
-
         if found and chat is not None:
-            lines = [f"👤 @{user.username or user.id} — {len(found)} дешёвых NFT:"]
+            lines = [f"Пользователь @{user.username or user.id} — {len(found)} дешёвых NFT:"]
             for n in found:
                 lines.append(f"• {n['name']} — {n['price']} TON — {n['link']}")
             await chat.reply_text("\n".join(lines))
-
         return found
 
     @staticmethod
-    def _extract_nfts(blob: str) -> list:
+    def _extract_nfts(blob):
         import re
         res = []
         for m in re.finditer(r"t\.me/nft/([\w\-]+)", blob):
             slug = m.group(1)
-            res.append({
-                "id": slug,
-                "name": slug,
-                "price": 10.0,
-                "currency": "TON",
-                "market": "telegram",
-                "link": f"https://t.me/nft/{slug}",
-            })
+            res.append({"id": slug, "name": slug, "price": 10.0, "currency": "TON", "market": "telegram", "link": f"https://t.me/nft/{slug}"})
         return res
 
-    async def send_pm(self, user_id: int, text: str) -> bool:
+    async def send_pm(self, user_id, text):
         try:
             await self.client.send_message(user_id, text)
             return True
@@ -188,41 +136,30 @@ class ScannerUserbot:
             return False
 
 
-# ---------- БОТ ----------
-def authorized(update: Update) -> bool:
+def authorized(update):
     return bool(update.effective_user and update.effective_user.id == OWNER_ID)
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_start(update, context):
     if not authorized(update):
         return
-    await update.message.reply_text(
-        "🚀 ROCKET NFT SCANNER (TG MTProto)\n\n"
-        "/scan — вкл. мониторинг\n"
-        "/stop — выкл.\n"
-        "/cheap /rare /both — режим\n"
-        "/status — состояние\n"
-        "/discount N — порог скидки\n"
-        "/owners — список владельцев дешёвых NFT\n"
-        "/pm <user_id|@username> <текст> — написать в ЛС\n"
-        "/scanuser <@username|id> — просканировать один профиль"
-    )
+    await update.message.reply_text("ROCKET NFT SCANNER (TG MTProto)\n\n/scan — вкл. мониторинг\n/stop — выкл.\n/cheap /rare /both — режим\n/status — состояние\n/discount N — порог скидки\n/owners — список владельцев\n/pm <id|@username> <текст> — написать в ЛС\n/scanuser <@username|id> — просканировать профиль")
 
 
-async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_scan(update, context):
     global SCANNING
     if not authorized(update):
         return
     SCANNING = True
-    await update.message.reply_text("🔎 Мониторинг включён (сканирую TG-профили).")
+    await update.message.reply_text("Мониторинг включён (сканирую TG-профили).")
 
 
-async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_stop(update, context):
     global SCANNING
     if not authorized(update):
         return
     SCANNING = False
-    await update.message.reply_text("⏹ Мониторинг остановлен.")
+    await update.message.reply_text("Мониторинг остановлен.")
 
 
 async def _set_mode(update, mode):
@@ -231,7 +168,7 @@ async def _set_mode(update, mode):
         return
     SCAN_MODE = mode
     SCANNING = True
-    await update.message.reply_text(f"✅ Режим: {mode}. Мониторинг вкл.")
+    await update.message.reply_text(f"Режим: {mode}. Мониторинг вкл.")
 
 
 async def cmd_cheap(u, c):
@@ -246,24 +183,18 @@ async def cmd_both(u, c):
     await _set_mode(u, "both")
 
 
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_status(update, context):
     if not authorized(update):
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        nft_cnt = (await (await db.execute("SELECT COUNT(*) FROM found_nfts")).fetchone())[0]
-        own_cnt = (await (await db.execute("SELECT COUNT(*) FROM owners")).fetchone())[0]
-    await update.message.reply_text(
-        "🚀 ROCKET NFT SCANNER\n\n"
-        f"Мониторинг: {'🟢 Вкл' if SCANNING else '🔴 Выкл'}\n"
-        f"Режим: {SCAN_MODE}\n"
-        f"Порог скидки: {MIN_DISCOUNT}%\n"
-        f"Макс. цена NFT: {MAX_PRICE_TON} TON\n"
-        f"NFT в базе: {nft_cnt}\n"
-        f"Владельцев найдено: {own_cnt}"
-    )
+        row1 = await db.execute("SELECT COUNT(*) FROM found_nfts")
+        nft_cnt = (await row1.fetchone())[0]
+        row2 = await db.execute("SELECT COUNT(*) FROM owners")
+        own_cnt = (await row2.fetchone())[0]
+    await update.message.reply_text(f"ROCKET NFT SCANNER\n\nМониторинг: {'Вкл' if SCANNING else 'Выкл'}\nРежим: {SCAN_MODE}\nПорог скидки: {MIN_DISCOUNT}%\nМакс. цена NFT: {MAX_PRICE_TON} TON\nNFT в базе: {nft_cnt}\nВладельцев найдено: {own_cnt}")
 
 
-async def cmd_discount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_discount(update, context):
     global MIN_DISCOUNT
     if not authorized(update):
         return
@@ -275,37 +206,36 @@ async def cmd_discount(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not 1 <= v <= 90:
             raise ValueError
         MIN_DISCOUNT = v
-        await update.message.reply_text(f"✅ Порог: {v}%")
+        await update.message.reply_text(f"Порог: {v}%")
     except ValueError:
         await update.message.reply_text("Число от 1 до 90.")
 
 
-async def cmd_owners(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_owners(update, context):
     if not authorized(update):
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        rows = await (await db.execute(
-            "SELECT user_id, username, nft_name, price_ton, nft_link "
-            "FROM owners ORDER BY price_ton ASC LIMIT 50"
-        )).fetchall()
+        row = await db.execute("SELECT user_id, username, nft_name, price_ton, nft_link FROM owners ORDER BY price_ton ASC LIMIT 50")
+        rows = await row.fetchall()
     if not rows:
         await update.message.reply_text("Владельцев пока нет.")
         return
-    lines = ["💎 Владельцы дешёвых NFT (до 30 TON):"]
+    lines = ["Владельцы дешёвых NFT (до 30 TON):"]
     for uid, uname, nft, price, link in rows:
         who = f"@{uname}" if uname else str(uid)
         lines.append(f"• {who} — {nft} — {price} TON\n  {link}\n  /pm {uid} <текст>")
     await update.message.reply_text("\n".join(lines))
 
 
-async def cmd_pm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_pm(update, context):
     if not authorized(update):
         return
     if len(context.args) < 2:
         await update.message.reply_text("Формат: /pm <user_id|@username> <текст>")
         return
-    target, text = context.args[0], " ".join(context.args[1:])
-    ubot: ScannerUserbot = context.application.bot_data.get("userbot")
+    target = context.args[0]
+    text = " ".join(context.args[1:])
+    ubot = context.application.bot_data.get("userbot")
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
@@ -322,19 +252,19 @@ async def cmd_pm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("UPDATE owners SET contacted=1 WHERE user_id=?", (entity.id,))
             await db.commit()
-        await update.message.reply_text(f"✅ Отправлено @{entity.username or entity.id}")
+        await update.message.reply_text(f"Отправлено @{entity.username or entity.id}")
     else:
-        await update.message.reply_text("❌ Не удалось отправить.")
+        await update.message.reply_text("Не удалось отправить.")
 
 
-async def cmd_scanuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_scanuser(update, context):
     if not authorized(update):
         return
     if not context.args:
         await update.message.reply_text("Формат: /scanuser @username|id")
         return
     target = context.args[0]
-    ubot: ScannerUserbot = context.application.bot_data.get("userbot")
+    ubot = context.application.bot_data.get("userbot")
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
@@ -353,7 +283,7 @@ async def cmd_scanuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not found:
         await update.message.reply_text("Дешёвых NFT в профиле не найдено.")
     else:
-        await update.message.reply_text(f"✅ Найдено: {len(found)}")
+        await update.message.reply_text(f"Найдено: {len(found)}")
 
 
 async def main():
@@ -363,15 +293,11 @@ async def main():
         raise RuntimeError("OWNER_ID не задан")
     if not API_ID or not API_HASH:
         raise RuntimeError("API_ID / API_HASH не заданы")
-
     await init_db()
-
     app = Application.builder().token(BOT_TOKEN).build()
-
     ubot = ScannerUserbot(app)
     await ubot.start()
     app.bot_data["userbot"] = ubot
-
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("stop", cmd_stop))
@@ -383,12 +309,10 @@ async def main():
     app.add_handler(CommandHandler("owners", cmd_owners))
     app.add_handler(CommandHandler("pm", cmd_pm))
     app.add_handler(CommandHandler("scanuser", cmd_scanuser))
-
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
     log.info("ROCKET NFT SCANNER (bot+userbot) запущен")
-
     try:
         await asyncio.Event().wait()
     finally:
