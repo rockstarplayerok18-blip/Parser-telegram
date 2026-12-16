@@ -1,7 +1,5 @@
 import os
 import asyncio
-import base64
-import tempfile
 import logging
 from typing import Optional
 
@@ -9,6 +7,7 @@ import aiosqlite
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import User
 from telethon.errors import FloodWaitError
@@ -17,7 +16,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
-SESSION = os.getenv("SESSION_NAME", "rocket_scanner")
 SESSION_B64 = os.getenv("SESSION_B64", "")
 
 MAX_PRICE_TON = 30.0
@@ -95,15 +93,17 @@ class ScannerUserbot:
         self.client = None
 
     async def start(self):
-        if SESSION_B64:
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".session")
-            tmp.write(base64.b64decode(SESSION_B64))
-            tmp.close()
-            session_path = tmp.name
-        else:
-            session_path = SESSION
-        self.client = TelegramClient(session_path, API_ID, API_HASH)
-        await self.client.start()
+        if not SESSION_B64:
+            raise RuntimeError(
+                "SESSION_B64 не задан. Сгенерируй StringSession и положи в переменную."
+            )
+        session = StringSession(SESSION_B64)
+        self.client = TelegramClient(session, API_ID, API_HASH)
+        await self.client.connect()
+        if not await self.client.is_user_authorized():
+            raise RuntimeError(
+                "Сессия не авторизована. Сгенерируй StringSession заново."
+            )
         me = await self.client.get_me()
         log.info("Userbot запущен как %s (id=%s)", me.username, me.id)
 
