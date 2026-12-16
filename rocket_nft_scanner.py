@@ -30,11 +30,6 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
 )
 
-# Известные коллекции Telegram Gifts на TON
-TELEGRAM_GIFT_COLLECTIONS = [
-    "EQD0vdSA_NedR9uvbgN9EikRX-suesDxGeFg69XQMavfLqIw",
-]
-
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
 
@@ -189,17 +184,39 @@ def _extract_username_from_html(html: str):
 
 
 async def fetch_tonapi_gift_items(limit: int = 100):
-    """Достаём NFT-подарки Telegram из коллекций через TonAPI."""
+    """Ищем коллекции Telegram Gifts через TonAPI и берём их предметы."""
     items = []
-    for col in TELEGRAM_GIFT_COLLECTIONS:
-        url = (
-            f"{TONAPI}/nfts/collections/{col}/items"
-            f"?limit={limit}&offset=0"
+    collections = []
+
+    try:
+        data = await asyncio.to_thread(
+            _http_get_json, f"{TONAPI}/nfts/collections?limit=100"
         )
+        if isinstance(data, dict):
+            arr = data.get("nft_collections") or data.get("collections") or []
+        elif isinstance(data, list):
+            arr = data
+        else:
+            arr = []
+        for c in arr:
+            if not isinstance(c, dict):
+                continue
+            name = (c.get("name") or "").lower()
+            if "gift" in name or "telegram" in name:
+                addr = c.get("address")
+                if addr:
+                    collections.append(addr)
+    except Exception as e:
+        log.warning("TonAPI collections: %s", e)
+
+    log.info("Найдено коллекций Telegram Gifts: %d", len(collections))
+
+    for col in collections[:10]:
+        url = f"{TONAPI}/nfts/collections/{col}/items?limit={limit}&offset=0"
         try:
             data = await asyncio.to_thread(_http_get_json, url)
         except Exception as e:
-            log.warning("TonAPI collection %s: %s", col, e)
+            log.warning("TonAPI items %s: %s", col, e)
             continue
         if isinstance(data, dict):
             arr = data.get("nft_items") or data.get("items") or []
@@ -209,6 +226,7 @@ async def fetch_tonapi_gift_items(limit: int = 100):
             arr = []
         items.extend(arr)
         await asyncio.sleep(0.5)
+
     return items
 
 
