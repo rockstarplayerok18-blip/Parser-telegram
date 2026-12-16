@@ -35,7 +35,7 @@ FRAGMENT_SOURCES = [
 ]
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
 OWNERS_PER_PAGE = 10
-VERIFY_LIMIT = int(os.getenv("VERIFY_LIMIT", "50"))
+AUTO_VERIFY_LIMIT = int(os.getenv("AUTO_VERIFY_LIMIT", "100"))
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -63,16 +63,17 @@ async def init_db():
             "contacted INTEGER DEFAULT 0, "
             "verified INTEGER DEFAULT 0, "
             "has_gifts INTEGER DEFAULT 0, "
+            "is_ru INTEGER DEFAULT 0, "
             "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_owners_nft_user "
             "ON owners (nft_link, username)"
         )
-        # миграция старых таблиц (добавим колонки, если нет)
-        for col, ddl in (
-            ("verified", "ALTER TABLE owners ADD COLUMN verified INTEGER DEFAULT 0"),
-            ("has_gifts", "ALTER TABLE owners ADD COLUMN has_gifts INTEGER DEFAULT 0"),
+        for ddl in (
+            "ALTER TABLE owners ADD COLUMN verified INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN has_gifts INTEGER DEFAULT 0",
+            "ALTER TABLE owners ADD COLUMN is_ru INTEGER DEFAULT 0",
         ):
             try:
                 await db.execute(ddl)
@@ -195,15 +196,89 @@ async def scan_fragment_once():
     return total
 
 
+def _is_ru_text(text: str) -> bool:
+    if not text:
+        return False
+    cyr = len(re.findall(r"[А-Яа-яЁё]", text))
+    lat = len(re.findall(r"[A-Za-z]", text))
+    return cyr >= 2 and cyr >= lat
+
+
+async def verify_usernames(ubot, limit: int):
+    """Проверяет до limit юзов через userbot. Возвращает (checked, alive, gifts, ru)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        row = await db.execute(
+            "SELECT id, username FROM owners "
+            "WHERE verified=0 AND username<>'' ORDER BY id ASC LIMIT ?",
+            (limit,),
+        )
+        rows = await row.fetchall()
+
+    checked = alive = gifts = ru_cnt = 0
+    for rid, uname in rows:
+        checked += 1
+        info = await ubot.verify_username(uname)
+        if not info:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(
+                    "UPDATE owners SET verified=-1 WHERE id=?", (rid,)
+                )
+                await db.commit()
+            await asyncio.sleep(0.8)
+            continue
+
+        alive += 1
+        is_ru = 0
+        if _is_ru_text(info.get("first_name") or "") or _is_ru_text(
+            info.get("last_name") or ""
+        ) or _is_ru_text(info.get("about") or ""):
+            is_ru = 1
+        elif (info.get("lang") or "").lower().startswith("ru"):
+            is_ru = 1
+
+        if info.get("has_gifts"):
+            gifts += 1
+        if is_ru:
+            ru_cnt += 1
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE owners SET verified=1, has_gifts=?, user_id=?, "
+                "first_name=?, is_ru=? WHERE id=?",
+                (
+                    info.get("has_gifts") or 0,
+                    info.get("id") or 0,
+                    (info.get("first_name") or "")[:64],
+                    is_ru,
+                    rid,
+                ),
+            )
+            await db.commit()
+        await asyncio.sleep(0.8)
+    return checked, alive, gifts, ru_cnt
+
+
 async def fragment_loop():
     while True:
         if SCANNING:
             try:
                 n = await scan_fragment_once()
                 log.info("Fragment: сохранено юзов за проход: %d", n)
+                ubot = None
+                # авто-проверка, если userbot доступен (передаётся через глобал)
+                ubot = GLOBAL_UBOT.get("ubot")
+                if ubot and ubot.client:
+                    c, a, g, r = await verify_usernames(ubot, AUTO_VERIFY_LIMIT)
+                    log.info(
+                        "Авто-проверка: checked=%d alive=%d gifts=%d ru=%d",
+                        c, a, g, r,
+                    )
             except Exception as e:
                 log.warning("fragment_loop: %s", e)
         await asyncio.sleep(SCAN_INTERVAL)
+
+
+GLOBAL_UBOT = {}
 
 
 class ScannerUserbot:
@@ -302,7 +377,6 @@ class ScannerUserbot:
             return False
 
     async def verify_username(self, username: str):
-        """Проверяет, существует ли @username в Telegram и есть ли у него подарки."""
         if not username:
             return None
         try:
@@ -314,9 +388,13 @@ class ScannerUserbot:
             return None
 
         has_gifts = 0
+        first_name = entity.first_name or ""
+        last_name = entity.last_name or ""
+        about = ""
+        lang = getattr(entity, "lang_code", "") or ""
         try:
             full = await self.client(GetFullUserRequest(entity.id))
-            # В разных версиях Telethon поле может называться по-разному
+            about = full.full_user.about or ""
             for attr in ("saved_gifts", "gifts_count", "gifts"):
                 val = getattr(full.full_user, attr, None)
                 if val:
@@ -334,7 +412,10 @@ class ScannerUserbot:
         return {
             "id": entity.id,
             "username": entity.username or username,
-            "first_name": entity.first_name or "",
+            "first_name": first_name,
+            "last_name": last_name,
+            "about": about,
+            "lang": lang,
             "has_gifts": has_gifts,
         }
 
@@ -347,19 +428,19 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT SCANNER (Fragment юзы + проверка TG)\n\n"
-        "/scan — вкл. мониторинг\n"
+        "ROCKET NFT SCANNER (Fragment + TG + RU + подарки)\n\n"
+        "/scan — вкл. мониторинг (сбор + автопроверка)\n"
         "/stop — выкл.\n"
         "/cheap /rare /both — режим\n"
         "/status — состояние\n"
         "/discount N — порог скидки\n"
-        "/owners — проверенные юзы (есть в TG)\n"
+        "/owners — только с подарками (и RU)\n"
         "/owners N — пропустить N юзов\n"
-        "/ownersall — все юзы (без проверки)\n"
-        "/verify — проверить N юзов через userbot\n"
+        "/ownersall — все проверенные\n"
+        "/verify N — проверить N юзов вручную\n"
         "/pm <id|@username> <текст> — написать в ЛС\n"
         "/scanuser <@username|id> — просканировать профиль\n"
-        "/fragment — разовый проход по Fragment"
+        "/fragment — разовый проход + автопроверка"
     )
 
 
@@ -368,7 +449,9 @@ async def cmd_scan(update, context):
     if not authorized(update):
         return
     SCANNING = True
-    await update.message.reply_text("Мониторинг включён (Fragment).")
+    await update.message.reply_text(
+        "Мониторинг включён (Fragment + авто-проверка TG)."
+    )
 
 
 async def cmd_stop(update, context):
@@ -408,10 +491,16 @@ async def cmd_status(update, context):
         nft_cnt = (await row1.fetchone())[0]
         row2 = await db.execute("SELECT COUNT(*) FROM owners")
         own_cnt = (await row2.fetchone())[0]
-        row3 = await db.execute(
-            "SELECT COUNT(*) FROM owners WHERE verified=1"
-        )
+        row3 = await db.execute("SELECT COUNT(*) FROM owners WHERE verified=1")
         ver_cnt = (await row3.fetchone())[0]
+        row4 = await db.execute(
+            "SELECT COUNT(*) FROM owners WHERE verified=1 AND has_gifts>0"
+        )
+        gift_cnt = (await row4.fetchone())[0]
+        row5 = await db.execute(
+            "SELECT COUNT(*) FROM owners WHERE verified=1 AND has_gifts>0 AND is_ru=1"
+        )
+        ru_gift = (await row5.fetchone())[0]
     await update.message.reply_text(
         f"ROCKET NFT SCANNER\n\n"
         f"Мониторинг: {'Вкл' if SCANNING else 'Выкл'}\n"
@@ -420,7 +509,9 @@ async def cmd_status(update, context):
         f"Макс. цена NFT: {MAX_PRICE_TON} TON\n"
         f"NFT в базе: {nft_cnt}\n"
         f"Юзов в базе: {own_cnt}\n"
-        f"Проверено в TG: {ver_cnt}"
+        f"Проверено в TG: {ver_cnt}\n"
+        f"С подарками: {gift_cnt}\n"
+        f"RU + подарки: {ru_gift}"
     )
 
 
@@ -441,18 +532,26 @@ async def cmd_discount(update, context):
         await update.message.reply_text("Число от 1 до 90.")
 
 
-async def _send_owners(update, only_verified: bool, offset: int):
+async def _send_owners(update, mode: str, offset: int):
     async with aiosqlite.connect(DB_PATH) as db:
-        if only_verified:
+        if mode == "gifts":
             query = (
-                "SELECT username, nft_name, price_ton, nft_link, has_gifts "
-                "FROM owners WHERE verified=1 ORDER BY has_gifts DESC, price_ton ASC "
+                "SELECT username, nft_name, price_ton, nft_link, has_gifts, is_ru "
+                "FROM owners WHERE verified=1 AND has_gifts>0 "
+                "ORDER BY is_ru DESC, has_gifts DESC, price_ton ASC "
                 "LIMIT ? OFFSET ?"
+            )
+        elif mode == "gifts_ru":
+            query = (
+                "SELECT username, nft_name, price_ton, nft_link, has_gifts, is_ru "
+                "FROM owners WHERE verified=1 AND has_gifts>0 AND is_ru=1 "
+                "ORDER BY has_gifts DESC, price_ton ASC LIMIT ? OFFSET ?"
             )
         else:
             query = (
-                "SELECT username, nft_name, price_ton, nft_link, has_gifts "
-                "FROM owners ORDER BY price_ton ASC LIMIT ? OFFSET ?"
+                "SELECT username, nft_name, price_ton, nft_link, has_gifts, is_ru "
+                "FROM owners WHERE verified=1 ORDER BY has_gifts DESC, price_ton ASC "
+                "LIMIT ? OFFSET ?"
             )
         row = await db.execute(query, (OWNERS_PER_PAGE, offset))
         rows = await row.fetchall()
@@ -460,11 +559,13 @@ async def _send_owners(update, only_verified: bool, offset: int):
         await update.message.reply_text("Владельцев пока нет.")
         return
     lines = [f"Юзы {offset + 1}–{offset + len(rows)}:"]
-    for uname, nft, price, link, has_gifts in rows:
+    for uname, nft, price, link, has_gifts, is_ru in rows:
         who = f"@{uname}" if uname else "?"
-        gift_mark = f" 🎁{has_gifts}" if has_gifts else ""
+        marks = f" 🎁{has_gifts}" if has_gifts else ""
+        if is_ru:
+            marks += " 🇷🇺"
         lines.append(
-            f"• {who}{gift_mark} — {nft} — {price} TON\n  {link}\n  /pm {who} <текст>"
+            f"• {who}{marks} — {nft} — {price} TON\n  {link}\n  /pm {who} <текст>"
         )
     lines.append(f"\nСледующие: /owners {offset + OWNERS_PER_PAGE}")
     await update.message.reply_text("\n".join(lines))
@@ -479,7 +580,19 @@ async def cmd_owners(update, context):
             offset = max(0, int(context.args[0]))
         except ValueError:
             offset = 0
-    await _send_owners(update, True, offset)
+    await _send_owners(update, "gifts", offset)
+
+
+async def cmd_owners_ru(update, context):
+    if not authorized(update):
+        return
+    offset = 0
+    if context.args:
+        try:
+            offset = max(0, int(context.args[0]))
+        except ValueError:
+            offset = 0
+    await _send_owners(update, "gifts_ru", offset)
 
 
 async def cmd_ownersall(update, context):
@@ -491,7 +604,7 @@ async def cmd_ownersall(update, context):
             offset = max(0, int(context.args[0]))
         except ValueError:
             offset = 0
-    await _send_owners(update, False, offset)
+    await _send_owners(update, "all", offset)
 
 
 async def cmd_verify(update, context):
@@ -501,49 +614,17 @@ async def cmd_verify(update, context):
     if not ubot or not ubot.client:
         await update.message.reply_text("Userbot не запущен.")
         return
-    limit = VERIFY_LIMIT
+    limit = AUTO_VERIFY_LIMIT
     if context.args:
         try:
-            limit = max(1, min(200, int(context.args[0])))
+            limit = max(1, min(300, int(context.args[0])))
         except ValueError:
             pass
     await update.message.reply_text(f"Проверяю до {limit} юзов через Telegram...")
-    async with aiosqlite.connect(DB_PATH) as db:
-        row = await db.execute(
-            "SELECT id, username FROM owners WHERE verified=0 AND username<>'' "
-            "ORDER BY id ASC LIMIT ?",
-            (limit,),
-        )
-        rows = await row.fetchall()
-
-    checked = 0
-    alive = 0
-    with_gifts = 0
-    for rid, uname in rows:
-        info = await ubot.verify_username(uname)
-        checked += 1
-        if info:
-            alive += 1
-            if info["has_gifts"]:
-                with_gifts += 1
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    "UPDATE owners SET verified=1, has_gifts=?, user_id=?, "
-                    "first_name=? WHERE id=?",
-                    (info["has_gifts"], info["id"], info["first_name"], rid),
-                )
-                await db.commit()
-        else:
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    "UPDATE owners SET verified=-1 WHERE id=?", (rid,)
-                )
-                await db.commit()
-        await asyncio.sleep(0.7)
-
+    c, a, g, r = await verify_usernames(ubot, limit)
     await update.message.reply_text(
-        f"Проверено: {checked}\nЕсть в TG: {alive}\nС подарками: {with_gifts}\n\n"
-        f"Смотри /owners"
+        f"Проверено: {c}\nЕсть в TG: {a}\nС подарками: {g}\nRU: {r}\n\n"
+        f"Смотри /owners (только с подарками)"
     )
 
 
@@ -611,9 +692,22 @@ async def cmd_scanuser(update, context):
 async def cmd_fragment(update, context):
     if not authorized(update):
         return
-    await update.message.reply_text("Запускаю разовый проход по Fragment...")
+    ubot = context.application.bot_data.get("userbot")
+    await update.message.reply_text(
+        "Запускаю проход по Fragment и авто-проверку в Telegram..."
+    )
     n = await scan_fragment_once()
-    await update.message.reply_text(f"Готово. Юзов сохранено: {n}")
+    c = a = g = r = 0
+    if ubot and ubot.client:
+        c, a, g, r = await verify_usernames(ubot, AUTO_VERIFY_LIMIT)
+    await update.message.reply_text(
+        f"Fragment: юзов {n}\n"
+        f"Проверено в TG: {c}\n"
+        f"Есть в TG: {a}\n"
+        f"С подарками: {g}\n"
+        f"RU: {r}\n\n"
+        f"Смотри /owners"
+    )
 
 
 async def main():
@@ -627,6 +721,7 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).build()
     ubot = ScannerUserbot(app)
     await ubot.start()
+    GLOBAL_UBOT["ubot"] = ubot
     app.bot_data["userbot"] = ubot
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("scan", cmd_scan))
@@ -637,6 +732,7 @@ async def main():
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("discount", cmd_discount))
     app.add_handler(CommandHandler("owners", cmd_owners))
+    app.add_handler(CommandHandler("ownersru", cmd_owners_ru))
     app.add_handler(CommandHandler("ownersall", cmd_ownersall))
     app.add_handler(CommandHandler("verify", cmd_verify))
     app.add_handler(CommandHandler("pm", cmd_pm))
@@ -646,7 +742,7 @@ async def main():
     await app.start()
     await app.updater.start_polling()
     asyncio.create_task(fragment_loop())
-    log.info("ROCKET NFT SCANNER (Fragment юзы + проверка TG) запущен")
+    log.info("ROCKET NFT SCANNER (Fragment + TG + RU + подарки) запущен")
     try:
         await asyncio.Event().wait()
     finally:
