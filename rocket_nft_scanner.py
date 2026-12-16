@@ -183,50 +183,25 @@ def _extract_username_from_html(html: str):
     return None
 
 
-async def fetch_tonapi_gift_items(limit: int = 100):
-    """Ищем коллекции Telegram Gifts через TonAPI и берём их предметы."""
+async def fetch_tonapi_nft_items(limit: int = 100):
+    """Берём NFT-предметы через TonAPI (nfts/items)."""
     items = []
-    collections = []
-
+    url = f"{TONAPI}/nfts/items?limit={limit}&offset=0"
     try:
-        data = await asyncio.to_thread(
-            _http_get_json, f"{TONAPI}/nfts/collections?limit=100"
-        )
-        if isinstance(data, dict):
-            arr = data.get("nft_collections") or data.get("collections") or []
-        elif isinstance(data, list):
-            arr = data
-        else:
-            arr = []
-        for c in arr:
-            if not isinstance(c, dict):
-                continue
-            name = (c.get("name") or "").lower()
-            if "gift" in name or "telegram" in name:
-                addr = c.get("address")
-                if addr:
-                    collections.append(addr)
+        data = await asyncio.to_thread(_http_get_json, url)
     except Exception as e:
-        log.warning("TonAPI collections: %s", e)
+        log.warning("TonAPI items: %s", e)
+        return items
 
-    log.info("Найдено коллекций Telegram Gifts: %d", len(collections))
+    if isinstance(data, dict):
+        arr = data.get("nft_items") or data.get("items") or []
+    elif isinstance(data, list):
+        arr = data
+    else:
+        arr = []
 
-    for col in collections[:10]:
-        url = f"{TONAPI}/nfts/collections/{col}/items?limit={limit}&offset=0"
-        try:
-            data = await asyncio.to_thread(_http_get_json, url)
-        except Exception as e:
-            log.warning("TonAPI items %s: %s", col, e)
-            continue
-        if isinstance(data, dict):
-            arr = data.get("nft_items") or data.get("items") or []
-        elif isinstance(data, list):
-            arr = data
-        else:
-            arr = []
-        items.extend(arr)
-        await asyncio.sleep(0.5)
-
+    log.info("TonAPI raw items: %d", len(arr))
+    items.extend(arr)
     return items
 
 
@@ -252,6 +227,8 @@ class ScannerUserbot:
         cached = await get_resolved(address)
         if cached is not None:
             return cached or None
+
+        # 1. Fragment search
         try:
             q = urllib.parse.quote(address)
             html = await asyncio.to_thread(
@@ -263,6 +240,8 @@ class ScannerUserbot:
                 return u
         except Exception:
             pass
+
+        # 2. TonAPI account metadata
         try:
             data = await asyncio.to_thread(
                 _http_get_json,
@@ -282,6 +261,7 @@ class ScannerUserbot:
                         return u
         except Exception:
             pass
+
         await save_resolved(address, "")
         return None
 
@@ -320,8 +300,8 @@ class ScannerUserbot:
 
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        items = await fetch_tonapi_gift_items(limit=100)
-        log.info("TonAPI gift items: %d", len(items))
+        items = await fetch_tonapi_nft_items(limit=100)
+        log.info("TonAPI items total: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
@@ -338,15 +318,25 @@ class ScannerUserbot:
                 addr = it.get("owner_address")
             if not addr:
                 continue
-            uname = await self.resolve_address_to_username(addr)
-            if not uname:
+
+            # пробуем сразу взять username из метаданных, если есть
+            uname = (
+                (owner_obj.get("name") if isinstance(owner_obj, dict) else None)
+                or it.get("owner_name")
+            )
+            if isinstance(uname, str) and uname.startswith("@"):
+                uname = uname[1:]
+            else:
+                uname = await self.resolve_address_to_username(addr)
+
+            if not uname or uname in shown:
                 continue
-            if uname in shown:
-                continue
+
             info = await self.get_user_info(uname)
             if not info:
                 await asyncio.sleep(0.4)
                 continue
+
             await save_owner(
                 info["username"],
                 user_id=info["id"],
@@ -364,6 +354,7 @@ class ScannerUserbot:
                 await db.commit()
             result.append(info)
             await asyncio.sleep(0.4)
+
         return result
 
 
@@ -375,7 +366,7 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER (TonAPI + Fragment)\n\n"
+        "ROCKET NFT PARSER (TonAPI)\n\n"
         "/parser — 10 новых юзов с NFT\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
@@ -503,7 +494,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER (TonAPI + Fragment) запущен")
+    log.info("ROCKET NFT PARSER (TonAPI) запущен")
     try:
         await asyncio.Event().wait()
     finally:
