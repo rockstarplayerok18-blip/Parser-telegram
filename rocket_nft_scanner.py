@@ -54,6 +54,10 @@ async def init_db():
             "address TEXT PRIMARY KEY, username TEXT, "
             "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS seen_collections ("
+            "address TEXT PRIMARY KEY, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
         for ddl in (
             "ALTER TABLE owners ADD COLUMN is_ru INTEGER DEFAULT 0",
             "ALTER TABLE owners ADD COLUMN shown INTEGER DEFAULT 0",
@@ -173,64 +177,48 @@ def _extract_username_from_html(html: str):
     return None
 
 
-async def fetch_tonapi_nft_items(limit: int = 100):
-    """Берём все коллекции (до 50) и их NFT-предметы через TonAPI."""
-    items = []
-
+async def fetch_all_collections():
+    cols = []
     try:
         data = await asyncio.to_thread(
             _http_get_json,
-            f"{TONAPI}/nfts/collections?limit=50",
+            f"{TONAPI}/nfts/collections?limit=100",
             _tonapi_headers(),
-            15,
+            20,
         )
     except Exception as e:
         log.warning("TonAPI collections: %s", e)
-        return items
-
+        return cols
     if isinstance(data, dict):
         arr = data.get("nft_collections") or data.get("collections") or []
     elif isinstance(data, list):
         arr = data
     else:
         arr = []
-
-    log.info("Collections received: %d", len(arr))
-
-    col_addrs = []
     for c in arr:
-        if not isinstance(c, dict):
-            continue
-        addr = c.get("address")
-        if addr:
-            col_addrs.append(addr)
+        if isinstance(c, dict):
+            addr = c.get("address")
+            if addr:
+                cols.append(addr)
+    return cols
 
-    for col in col_addrs[:50]:
-        try:
-            data = await asyncio.to_thread(
-                _http_get_json,
-                f"{TONAPI}/nfts/collections/{col}/items?limit={limit}&offset=0",
-                _tonapi_headers(),
-                15,
-            )
-        except Exception as e:
-            log.warning("TonAPI items %s: %s", col, e)
-            continue
-        if isinstance(data, dict):
-            arr2 = data.get("nft_items") or data.get("items") or []
-        elif isinstance(data, list):
-            arr2 = data
-        else:
-            arr2 = []
-        log.info("Collection %s -> %d items", col, len(arr2))
-        if arr2:
-            items.extend(arr2)
-        await asyncio.sleep(1.2)
-        if len(items) >= limit:
-            break
 
-    log.info("NFT items total: %d", len(items))
-    return items
+async def fetch_collection_items(col_addr, limit: int = 100):
+    try:
+        data = await asyncio.to_thread(
+            _http_get_json,
+            f"{TONAPI}/nfts/collections/{col_addr}/items?limit={limit}&offset=0",
+            _tonapi_headers(),
+            20,
+        )
+    except Exception as e:
+        log.warning("TonAPI items %s: %s", col_addr, e)
+        return []
+    if isinstance(data, dict):
+        return data.get("nft_items") or data.get("items") or []
+    if isinstance(data, list):
+        return data
+    return []
 
 
 class ScannerUserbot:
@@ -265,7 +253,7 @@ class ScannerUserbot:
             )
             if isinstance(data, dict):
                 name = data.get("name") or ""
-                if name.startswith("@"):
+                if isinstance(name, str) and name.startswith("@"):
                     u = name[1:]
                     await save_resolved(address, u)
                     return u
@@ -326,71 +314,86 @@ class ScannerUserbot:
 
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        items = await fetch_tonapi_nft_items(limit=100)
-        log.info("NFT items total: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
             shown = {r[0] for r in await row.fetchall()}
 
-        for it in items:
+        cols = await fetch_all_collections()
+        log.info("Collections: %d", len(cols))
+
+        for col in cols:
             if len(result) >= limit:
                 break
-            if not isinstance(it, dict):
-                continue
+            items = await fetch_collection_items(col, limit=100)
+            if items:
+                log.info("Collection %s -> %d items", col, len(items))
+            for it in items:
+                if len(result) >= limit:
+                    break
+                if not isinstance(it, dict):
+                    continue
 
-            owner_obj = it.get("owner") or {}
-            if isinstance(owner_obj, dict):
-                addr = owner_obj.get("address")
-                name = owner_obj.get("name")
-            else:
-                addr = it.get("owner_address")
-                name = it.get("owner_name")
+                owner_obj = it.get("owner") or {}
+                if isinstance(owner_obj, dict):
+                    addr = owner_obj.get("address")
+                    name = owner_obj.get("name")
+                else:
+                    addr = it.get("owner_address")
+                    name = it.get("owner_name")
 
-            if not addr and not name:
-                continue
+                if not addr and not name:
+                    continue
 
-            uname = None
-            if isinstance(name, str) and name:
-                uname = name.lstrip("@")
-            if not uname:
-                uname = await self.resolve_address_to_username(addr)
-            if not uname or uname in shown:
-                continue
+                uname = None
+                if isinstance(name, str) and name:
+                    uname = name.lstrip("@")
+                if not uname:
+                    uname = await self.resolve_address_to_username(addr)
+                if not uname or uname in shown:
+                    continue
 
-            info = await self.get_user_info(uname)
-            if not info:
-                await asyncio.sleep(0.4)
-                continue
+                info = await self.get_user_info(uname)
+                if not info:
+                    await asyncio.sleep(0.4)
+                    continue
 
-            price_ton = 0.0
-            try:
-                price_ton = float(it.get("price", 0)) / 1_000_000_000.0
-            except Exception:
-                pass
+                price_ton = 0.0
+                sale = it.get("sale") or {}
+                if isinstance(sale, dict):
+                    p = sale.get("price") or {}
+                    if isinstance(p, dict):
+                        try:
+                            price_ton = float(p.get("value", 0)) / 1_000_000_000.0
+                        except Exception:
+                            price_ton = 0.0
+                if price_ton > MAX_PRICE_TON:
+                    continue
 
-            await save_owner(
-                info["username"],
-                user_id=info["id"],
-                first_name=info["first_name"],
-                price=price_ton,
-                is_ru=info["is_ru"],
-            )
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute(
-                    "UPDATE owners SET shown=1 WHERE username=?",
-                    (info["username"],),
+                await save_owner(
+                    info["username"],
+                    user_id=info["id"],
+                    first_name=info["first_name"],
+                    price=price_ton,
+                    is_ru=info["is_ru"],
                 )
-                await db.commit()
-            result.append(
-                {
-                    "username": info["username"],
-                    "price": price_ton,
-                    "is_ru": info["is_ru"],
-                }
-            )
-            await asyncio.sleep(0.4)
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute(
+                        "UPDATE owners SET shown=1 WHERE username=?",
+                        (info["username"],),
+                    )
+                    await db.commit()
+                result.append(
+                    {
+                        "username": info["username"],
+                        "price": price_ton,
+                        "is_ru": info["is_ru"],
+                    }
+                )
+                await asyncio.sleep(0.4)
+            await asyncio.sleep(1.2)
 
+        log.info("Found users: %d", len(result))
         return result
 
 
@@ -402,7 +405,7 @@ async def cmd_start(update, context):
     if not authorized(update):
         return
     await update.message.reply_text(
-        "ROCKET NFT PARSER (TonAPI)\n\n"
+        "ROCKET NFT PARSER (TonAPI финал)\n\n"
         "/parser — 10 новых юзов с NFT\n"
         "/owners — сохранённые (по 10)\n"
         "/reset — сбросить «показанные»\n"
@@ -532,7 +535,7 @@ async def main():
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
-    log.info("ROCKET NFT PARSER (TonAPI) запущен")
+    log.info("ROCKET NFT PARSER (TonAPI финал) запущен")
     try:
         await asyncio.Event().wait()
     finally:
