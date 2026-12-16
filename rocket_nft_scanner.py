@@ -30,6 +30,11 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
 )
 
+# Известные коллекции Telegram Gifts на TON
+TELEGRAM_GIFT_COLLECTIONS = [
+    "EQD0vdSA_NedR9uvbgN9EikRX-suesDxGeFg69XQMavfLqIw",
+]
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
 
@@ -49,7 +54,8 @@ async def init_db():
         )
         await db.execute(
             "CREATE TABLE IF NOT EXISTS resolved_addrs ("
-            "address TEXT PRIMARY KEY, username TEXT, ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+            "address TEXT PRIMARY KEY, username TEXT, "
+            "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
         )
         for ddl in (
             "ALTER TABLE owners ADD COLUMN has_gifts INTEGER DEFAULT 0",
@@ -125,7 +131,8 @@ async def save_resolved(address, username):
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             await db.execute(
-                "INSERT OR REPLACE INTO resolved_addrs (address, username) VALUES (?,?)",
+                "INSERT OR REPLACE INTO resolved_addrs (address, username) "
+                "VALUES (?,?)",
                 (address, username or ""),
             )
             await db.commit()
@@ -181,22 +188,21 @@ def _extract_username_from_html(html: str):
     return None
 
 
-async def fetch_tonapi_nft_items(limit: int = 100):
-    """Берёт NFT-подарки Telegram через TonAPI."""
+async def fetch_tonapi_gift_items(limit: int = 100):
+    """Достаём NFT-подарки Telegram из коллекций через TonAPI."""
     items = []
-    # Пробуем коллекции и предметы
-    urls = [
-        f"{TONAPI}/nfts/collections?limit=50",
-        f"{TONAPI}/nfts/items?limit={limit}",
-    ]
-    for url in urls:
+    for col in TELEGRAM_GIFT_COLLECTIONS:
+        url = (
+            f"{TONAPI}/nfts/collections/{col}/items"
+            f"?limit={limit}&offset=0"
+        )
         try:
             data = await asyncio.to_thread(_http_get_json, url)
         except Exception as e:
-            log.warning("TonAPI %s: %s", url, e)
+            log.warning("TonAPI collection %s: %s", col, e)
             continue
         if isinstance(data, dict):
-            arr = data.get("nft_items") or data.get("items") or data.get("collections") or []
+            arr = data.get("nft_items") or data.get("items") or []
         elif isinstance(data, list):
             arr = data
         else:
@@ -223,13 +229,11 @@ class ScannerUserbot:
         log.info("Userbot запущен как %s (id=%s)", me.username, me.id)
 
     async def resolve_address_to_username(self, address: str):
-        """Резолвит TON-адрес в @username через Fragment и кэш."""
         if not address:
             return None
         cached = await get_resolved(address)
         if cached is not None:
             return cached or None
-        # 1. Fragment поиск по адресу
         try:
             q = urllib.parse.quote(address)
             html = await asyncio.to_thread(
@@ -241,10 +245,10 @@ class ScannerUserbot:
                 return u
         except Exception:
             pass
-        # 2. TonAPI account metadata
         try:
             data = await asyncio.to_thread(
-                _http_get_json, f"{TONAPI}/accounts/{urllib.parse.quote(address)}"
+                _http_get_json,
+                f"{TONAPI}/accounts/{urllib.parse.quote(address)}",
             )
             if isinstance(data, dict):
                 name = data.get("name") or ""
@@ -298,8 +302,8 @@ class ScannerUserbot:
 
     async def parse_and_verify(self, limit: int = 10):
         result = []
-        items = await fetch_tonapi_nft_items(limit=100)
-        log.info("TonAPI items: %d", len(items))
+        items = await fetch_tonapi_gift_items(limit=100)
+        log.info("TonAPI gift items: %d", len(items))
 
         async with aiosqlite.connect(DB_PATH) as db:
             row = await db.execute("SELECT username FROM owners WHERE shown=1")
