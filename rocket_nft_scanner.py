@@ -27,15 +27,17 @@ SCANNING = False
 SCAN_MODE = "both"
 DB_PATH = os.getenv("DB_PATH", "/app/data/scanner.db")
 
-# Fragment endpoints (публичные, без ключей)
 FRAGMENT_BASE = "https://fragment.com"
-FRAGMENT_SOURCES = [
-    f"{FRAGMENT_BASE}/gifts?sort=price_asc&filter=listed",
-    f"{FRAGMENT_BASE}/usernames?sort=price_asc&filter=listed",
-    f"{FRAGMENT_BASE}/numbers?sort=price_asc&filter=listed",
+FRAGMENT_API_SOURCES = [
+    "https://api.fragment.com/api/gifts/list?sort=price_asc&filter=listed&limit=50",
+    "https://api.fragment.com/api/usernames/list?sort=price_asc&filter=listed&limit=50",
+    "https://api.fragment.com/api/numbers/list?sort=price_asc&filter=listed&limit=50",
 ]
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))  # сек между обходами
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124 Safari/537.36"
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ROCKET")
@@ -101,98 +103,92 @@ async def save_owner(username, nft_name, price, link, user_id=None):
         await db.commit()
 
 
-def _http_get(url: str, timeout: int = 25) -> str:
+def _http_get_json(url: str, timeout: int = 25):
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml",
+            "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://fragment.com/",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+        raw = resp.read().decode("utf-8", errors="ignore")
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
 
 
-def _parse_fragment_page(html: str, market: str):
-    """Парсит публичную страницу Fragment и возвращает список лотов."""
-    items = []
-    # Fragment встраивает JSON в <script> или data-атрибуты.
-    # Ищем блоки вида {"price":..,"owner":..,"name":..}
-    # Универсальный regex по ссылкам на лоты.
-    for m in re.finditer(
-        r'href="(/[^"]+/(?:gift|username|number)/[^"]+)"', html
-    ):
-        path = m.group(1)
-        link = FRAGMENT_BASE + path
-        slug = path.rstrip("/").split("/")[-1]
-
-        # цена рядом (TON)
+def _iter_items_from_json(data):
+    if not data:
+        return []
+    stack = [data]
+    found = []
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in ("items", "list", "results", "data") and isinstance(v, list):
+                    found.extend(v)
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    out = []
+    for it in found:
+        if not isinstance(it, dict):
+            continue
         price = None
-        window = html[m.end(): m.end() + 2000]
-        pm = re.search(r'(\d+(?:[.,]\d+)?)\s*TON', window, re.I)
-        if pm:
-            try:
-                price = float(pm.group(1).replace(",", "."))
-            except ValueError:
-                price = None
-        if price is None:
-            pm2 = re.search(r'"price"\s*:\s*"?(\d+(?:\.\d+)?)"?', window)
-            if pm2:
-                price = float(pm2.group(1))
+        for k in ("price", "salePrice", "amount", "buyPrice"):
+            if it.get(k) is not None:
+                try:
+                    price = float(it[k])
+                    break
+                except Exception:
+                    pass
         if price is None:
             continue
-
-        # владелец: @username в блоке
+        name = it.get("name") or it.get("title") or it.get("slug") or it.get("number")
+        link = it.get("url") or it.get("link")
+        if not link:
+            slug = it.get("slug") or name
+            if slug:
+                link = f"{FRAGMENT_BASE}/gift/{slug}"
         owner = None
-        om = re.search(r'@([A-Za-z0-9_]{3,32})', window)
-        if om:
-            owner = om.group(1)
-        else:
-            om2 = re.search(r'"owner"\s*:\s*"([^"]+)"', window)
-            if om2:
-                owner = om2.group(1)
-        # user_id если есть
-        uid = None
-        um = re.search(r'"owner_id"\s*:\s*(\d+)', window)
-        if um:
-            uid = int(um.group(1))
-
-        items.append(
-            {
-                "id": slug,
-                "name": slug,
-                "price": price,
-                "currency": "TON",
-                "market": market,
-                "link": link,
-                "owner": owner,
-                "owner_id": uid,
-            }
-        )
-    # дедуп по link
-    seen = set()
-    uniq = []
-    for it in items:
-        if it["link"] in seen:
-            continue
-        seen.add(it["link"])
-        uniq.append(it)
-    return uniq
+        for k in ("owner", "ownerUsername", "username", "seller"):
+            v = it.get(k)
+            if isinstance(v, str) and v:
+                owner = v.lstrip("@")
+                break
+        uid = it.get("ownerId") or it.get("owner_id")
+        if name:
+            out.append(
+                {
+                    "id": str(it.get("id") or name),
+                    "name": str(name),
+                    "price": price,
+                    "currency": "TON",
+                    "market": "fragment",
+                    "link": link or FRAGMENT_BASE,
+                    "owner": owner,
+                    "owner_id": int(uid) if uid else None,
+                }
+            )
+    return out
 
 
 async def scan_fragment_once():
-    """Один проход по Fragment. Возвращает количество найденных юзов."""
     total = 0
-    for url in FRAGMENT_SOURCES:
+    for url in FRAGMENT_API_SOURCES:
         try:
-            html = await asyncio.to_thread(_http_get, url)
+            data = await asyncio.to_thread(_http_get_json, url)
         except Exception as e:
-            log.warning("Fragment fetch %s: %s", url, e)
+            log.warning("Fragment API fetch %s: %s", url, e)
             continue
-        market = "fragment"
-        items = _parse_fragment_page(html, market)
-        log.info("Fragment %s -> %d лотов", url, len(items))
+        items = _iter_items_from_json(data)
+        log.info("Fragment API %s -> %d лотов", url, len(items))
         for it in items:
             if it["price"] > MAX_PRICE_TON:
                 continue
@@ -206,7 +202,7 @@ async def scan_fragment_once():
                     it["owner_id"],
                 )
                 total += 1
-        await asyncio.sleep(1.5)  # пауза, чтобы не словить 429
+        await asyncio.sleep(1.5)
     return total
 
 
