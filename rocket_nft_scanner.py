@@ -56,11 +56,15 @@ async def init_db():
         )
         await db.execute(
             "CREATE TABLE IF NOT EXISTS owners ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "user_id INTEGER, username TEXT, first_name TEXT, "
             "nft_name TEXT, price_ton REAL, nft_link TEXT, "
             "contacted INTEGER DEFAULT 0, "
-            "ts DATETIME DEFAULT CURRENT_TIMESTAMP, "
-            "PRIMARY KEY (nft_link, username))"
+            "ts DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_owners_nft_user "
+            "ON owners (nft_link, username)"
         )
         await db.commit()
 
@@ -69,7 +73,7 @@ async def save_nft(nft):
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             await db.execute(
-                "INSERT INTO found_nfts VALUES (?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO found_nfts VALUES (?,?,?,?,?,?)",
                 (
                     nft["id"],
                     nft["name"],
@@ -81,27 +85,35 @@ async def save_nft(nft):
             )
             await db.commit()
             return True
-        except aiosqlite.IntegrityError:
+        except Exception as e:
+            log.warning("save_nft error: %s", e)
             return False
 
 
 async def save_owner(username, nft_name, price, link, user_id=None):
+    username = (username or "").strip()
+    link = (link or "").strip()
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO owners (user_id, username, first_name, nft_name, "
-            "price_ton, nft_link) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(nft_link, username) DO UPDATE SET "
-            "price_ton=excluded.price_ton",
-            (
-                user_id or 0,
-                username or "",
-                "",
-                nft_name,
-                price,
-                link,
-            ),
-        )
-        await db.commit()
+        try:
+            row = await db.execute(
+                "SELECT id FROM owners WHERE nft_link=? AND username=?",
+                (link, username),
+            )
+            existing = await row.fetchone()
+            if existing:
+                await db.execute(
+                    "UPDATE owners SET price_ton=?, nft_name=? WHERE id=?",
+                    (price, nft_name, existing[0]),
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO owners (user_id, username, first_name, nft_name, "
+                    "price_ton, nft_link) VALUES (?,?,?,?,?,?)",
+                    (user_id or 0, username, "", nft_name, price, link),
+                )
+            await db.commit()
+        except Exception as e:
+            log.warning("save_owner error: %s", e)
 
 
 def _http_get(url: str, timeout: int = 20) -> str:
